@@ -19,7 +19,16 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 BOOT_DIR=/boot/gpu-unlock
 ENTRY=/boot/loader/entries/gpu-unlock.conf
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+installed_module=0
+cleanup() {
+  # Keep the shared module tree clean for the stock Omarchy images.
+  if [[ $installed_module == 1 && -n ${KVER:-} ]]; then
+    rm -f "/usr/lib/modules/$KVER/extra/gpu_unlock.ko.zst"
+    depmod "$KVER" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
 
 log() { printf 'omarchy-gpu-unlock: %s\n' "$*"; }
 die() { printf 'omarchy-gpu-unlock: %s\n' "$*" >&2; exit 1; }
@@ -61,6 +70,7 @@ KO=$GPU_UNLOCK_SRC/kernel/gpu_unlock/gpu_unlock.ko
 "$LINUX_SRC/scripts/sign-file" sha512 "$DB_KEY" "$DB_CERT" "$KO"
 zstd -q -f -T0 "$KO" -o "$WORK/gpu_unlock.ko.zst"
 install -Dm644 "$WORK/gpu_unlock.ko.zst" "/usr/lib/modules/$KVER/extra/gpu_unlock.ko.zst"
+installed_module=1
 depmod "$KVER"
 signer=$(modinfo -k "$KVER" -F signer gpu_unlock 2>/dev/null || true)
 [[ $signer == "Database Key" ]] || log "warning: module signer is '$signer'"

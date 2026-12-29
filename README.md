@@ -13,8 +13,8 @@ This repo follows the alternative in `omarchy-pkgs` `docs/kernel-modules.md`
 (option 2): a self-managed kernel signed by your own Secure Boot `db` key, with
 its own boot entry outside `omarchy-boot-sync`.
 
-Status: built and checked at build level on zephyr (Omarchy, linux-omarchy
-1:7.3.11-1, RTX 3090). Reboot test pending.
+Status: built and checked at build level on zephyr (RTX 3090) and nexus
+(RTX 3060 Ti) with linux-omarchy 1:7.3.11-1. Reboot test pending.
 
 ## What it does
 
@@ -26,8 +26,9 @@ Status: built and checked at build level on zephyr (Omarchy, linux-omarchy
    modules still verify) and this host's Secure Boot `db` certificate.
 2. Builds `bzImage` from the configured Omarchy kernel source.
 3. Builds `gpu_unlock.ko` for the same kernel release, signs it with the `db`
-   key, installs it to `/usr/lib/modules/<kver>/extra/gpu_unlock.ko.zst` and
-   runs `depmod`.
+   key, installs it to `/usr/lib/modules/<kver>/extra/gpu_unlock.ko.zst`,
+   runs `depmod`, and removes it again after the initramfs build so stock
+   Omarchy images stay clean.
 4. Builds the initramfs with mkinitcpio and gpu-unlock's own
    `zz-gpu-unlock.conf` drop-in (module order, overrides hook, firmware).
 5. Signs `vmlinuz` with `sbctl`, installs `/boot/gpu-unlock/vmlinuz` and
@@ -72,6 +73,21 @@ sudo omarchy-gpu-unlock-build
 ```
 
 Reboot and pick "Omarchy (gpu-unlock)" in the boot menu (hold Space).
+
+## Verify after reboot
+
+```sh
+cat /proc/cmdline | grep -o 'gpu_unlock.targets=[^ ]*'
+lsmod | grep gpu_unlock
+sudo journalctl -k -b | grep -i gpu_unlock
+lspci -nnk -s <PCI BDF>
+cat /proc/sys/kernel/tainted
+```
+
+The module log should show the target card unlocked. `tainted` 4096 is the
+normal out-of-tree module bit. To make the entry the persistent default,
+run `sudo bootctl set-default gpu-unlock.conf` after the test passes, and
+install the pacman hook first so kernel upgrades rebuild the entry.
 
 ## Kernel updates
 
