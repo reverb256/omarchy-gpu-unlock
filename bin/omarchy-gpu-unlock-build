@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Rebuild the gpu-unlock kernel, signed module, initramfs and systemd-boot
+# entry for Omarchy. Run as root. Configuration: /etc/omarchy-gpu-unlock.conf.
+set -euo pipefail
+
+CONF=${OMARCHY_GPU_UNLOCK_CONF:-/etc/omarchy-gpu-unlock.conf}
+[[ -r $CONF ]] || { echo "missing $CONF" >&2; exit 1; }
+# shellcheck disable=SC1090
+. "$CONF"
+
+: "${LINUX_SRC:?set LINUX_SRC in $CONF}"
+: "${GPU_UNLOCK_SRC:?set GPU_UNLOCK_SRC in $CONF}"
+: "${DB_KEY:=/var/lib/sbctl/keys/db/db.key}"
+: "${DB_CERT:=/var/lib/sbctl/keys/db/db.pem}"
+: "${TARGETS:=all}"
+: "${JOBS:=$(nproc)}"
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+BOOT_DIR=/boot/gpu-unlock
+ENTRY=/boot/loader/entries/gpu-unlock.conf
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+log() { printf 'omarchy-gpu-unlock: %s\n' "$*"; }
+die() { printf 'omarchy-gpu-unlock: %s\n' "$*" >&2; exit 1; }
+
+[[ $EUID -eq 0 ]] || die "run as root"
+for c in make gcc zstd openssl python3 depmod mkinitcpio sbctl sbverify modinfo; do
+  command -v "$c" >/dev/null || die "missing command: $c"
+done
+[[ -f $DB_KEY && -f $DB_CERT ]] || die "missing sbctl db key or cert"
+[[ -f $LINUX_SRC/.config ]] || die "no configured kernel source at $LINUX_SRC"
+[[ -f $GPU_UNLOCK_SRC/kernel/gpu_unlock/Kbuild ]] || die "no gpu-unlock source at $GPU_UNLOCK_SRC"
+[[ -f /etc/mkinitcpio.conf.d/zz-gpu-unlock.conf ]] || die "install gpu-unlock's mkinitcpio drop-in and overrides first"
+[[ -d /usr/lib/firmware/gpu-unlock/610.43.03 ]] || die "install the gpu-unlock 610.43.03 firmware first"
+grep -qx 'CONFIG_SYSTEM_TRUSTED_KEYS="certs/omarchy-modules.pem"' "$LINUX_SRC/.config" ||
+  die 'CONFIG_SYSTEM_TRUSTED_KEYS must be "certs/omarchy-modules.pem"'
+
+if [[ -f $LINUX_SRC/include/config/kernel.release ]]; then
+  KVER=$(cat "$LINUX_SRC/include/config/kernel.release")
+else
+  KVER=$(make -s -C "$LINUX_SRC" kernelrelease)
+fi
+[[ -n $KVER ]] || die "cannot read the kernel release"
+STOCK_VMLINUZ=/usr/lib/modules/$KVER/vmlinuz
+[[ -f $STOCK_VMLINUZ ]] || die "no stock vmlinuz at $STOCK_VMLINUZ (install linux-omarchy $KVER or sync the source)"
+
+PEM=$LINUX_SRC/certs/omarchy-modules.pem
+log "kernel $KVER: cert bundle"
+python3 "$HERE/certbundle.py" --source-pem "$PEM" --stock-vmlinuz "$STOCK_VMLINUZ" \
+  --extract-vmlinux "$LINUX_SRC/scripts/extract-vmlinux" --db-cert "$DB_CERT" --out "$WORK/omarchy-modules.pem"
+cp "$WORK/omarchy-modules.pem" "$PEM"
+
+log "building kernel (this takes several minutes)"
+make -C "$LINUX_SRC" -j"$JOBS" modules_prepare bzImage
+
+log "building and signing gpu_unlock.ko"
+make -C "$LINUX_SRC" M="$GPU_UNLOCK_SRC/kernel/gpu_unlock" modules
+KO=$GPU_UNLOCK_SRC/kernel/gpu_unlock/gpu_unlock.ko
+[[ -f $KO ]] || die "module build did not produce $KO"
+"$LINUX_SRC/scripts/sign-file" sha512 "$DB_KEY" "$DB_CERT" "$KO"
+zstd -q -f -T0 "$KO" -o "$WORK/gpu_unlock.ko.zst"
+install -Dm644 "$WORK/gpu_unlock.ko.zst" "/usr/lib/modules/$KVER/extra/gpu_unlock.ko.zst"
+depmod "$KVER"
+signer=$(modinfo -k "$KVER" -F signer gpu_unlock 2>/dev/null || true)
+[[ $signer == "Database Key" ]] || log "warning: module signer is '$signer'"
+
+log "building initramfs"
+mkinitcpio -n -k "$KVER" -g "$WORK/initramfs.img"
+
+log "signing vmlinuz"
+mkdir -p "$BOOT_DIR"
+sbctl sign -o "$BOOT_DIR/vmlinuz" "$LINUX_SRC/arch/x86/boot/bzImage"
+sbverify --cert "$DB_CERT" "$BOOT_DIR/vmlinuz" >/dev/null || die "vmlinuz signature check failed"
+install -m 600 "$WORK/initramfs.img" "$BOOT_DIR/initramfs.img"
+
+# Keep the stock default entry's options and add the opt-in kernel parameter.
+DEFAULT=$(awk '$1 == "default" { print $2; exit }' /boot/loader/loader.conf 2>/dev/null || true)
+STOCK_ENTRY=/boot/loader/entries/$DEFAULT
+OPTIONS=$(awk '$1 == "options" { sub(/^options[[:space:]]+/, ""); print; exit }' "$STOCK_ENTRY")
+[[ -n $OPTIONS ]] || die "cannot read options from $STOCK_ENTRY"
+OPTIONS=$(printf '%s\n' "$OPTIONS" | sed -E 's/[[:space:]]*gpu_unlock\.targets=[^[:space:]]+//g')
+OPTIONS="$OPTIONS gpu_unlock.targets=$TARGETS"
+
+cat > "$ENTRY.tmp" <<ENTRY_EOF
+title   Omarchy (gpu-unlock)
+version $KVER
+linux   /gpu-unlock/vmlinuz
+initrd  /gpu-unlock/initramfs.img
+options $OPTIONS
+ENTRY_EOF
+chmod 600 "$ENTRY.tmp"
+mv -f "$ENTRY.tmp" "$ENTRY"
+log "wrote $ENTRY; reboot and pick \"Omarchy (gpu-unlock)\""

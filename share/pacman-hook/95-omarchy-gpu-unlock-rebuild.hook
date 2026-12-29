@@ -1,0 +1,10 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = linux-omarchy
+
+[Action]
+Description = Rebuilding the gpu-unlock kernel and initramfs...
+When = PostTransaction
+Exec = /usr/local/sbin/omarchy-gpu-unlock-build
