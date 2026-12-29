@@ -48,7 +48,9 @@ supported. Set `BACKEND=uefi` or `BACKEND=kmod` in
      Repair restores missing or modified ESP files from the pristine cache,
      re-signs the loader if the `db` cert changed or the signature is invalid,
      recreates a missing `NVUnlock` entry and restores `BootOrder` priority.
-     Firmware/CMOS resets of NVRAM are repaired on the next boot.
+     Firmware/CMOS resets of NVRAM are repaired on the next boot. If the
+     firmware keeps resetting `BootOrder`, repair records the drift and
+     `fix-bootorder` renumbers the entry (see below).
    - `kmod`: pacman hook `95-omarchy-gpu-unlock-rebuild.hook` runs
      `hook-rebuild` after each `linux-omarchy` upgrade. It syncs the matching
      `linux-omarchy` source from `omacom/omarchy-pkgs` (sparse clone, version
@@ -111,9 +113,36 @@ sudo omarchy-gpu-unlock install --backend uefi \
 | `status` | GPUs, detected backend, Secure Boot, bootloader, ESP, UEFI entries/order/BootNext, signature, files, services, last verify |
 | `install [--backend auto\|uefi\|kmod] [--layout-dir DIR] [--rollback-dir DIR] [--no-arm] [--rebuild]` | Stage backend, sign, cache, install hooks/services, arm one-shot test boot |
 | `verify [--commit]` | Check live boot evidence; `--commit` makes the unlock persistent |
-| `repair [--auto]` | Restore files/signature/entry/BootOrder from cache and current state |
+| `repair [--auto]` | Restore files/signature/entry/BootOrder from cache and current state; record firmware reset of `BootOrder` |
+| `fix-bootorder` | Recreate the `NVUnlock` entry with fresh `Boot####` numbers so firmware that resets `BootOrder` refreshes its default order |
 | `rollback [--purge]` | Remove active boot selection (`--purge` removes files, hooks, units, state) |
 | `hook-rebuild` | Pacman hook entry point for `linux-omarchy` upgrades (kmod only) |
+
+## Firmware that resets BootOrder
+
+Some firmware (AMI on MSI boards, Insyde on HP boards, and others) accepts
+`BootOrder` writes and then puts its own default order back at the next power
+on. The NVUnlock loader still boots once through `BootNext`, so the commit
+succeeds, but the next normal boot returns to the old loader.
+
+`repair` detects this. When `phase=committed` and the NVUnlock entry is not
+first in `BootOrder`, it counts the boot, records `BootCurrent`, `BootOrder`
+and the AMI `DefaultBootOrder` hint in state, and re-applies the order. After
+two such boots, `status` and the log recommend the fix.
+
+`fix-bootorder` recreates the NVUnlock `Boot####` entry with a fresh
+firmware-assigned number, sets `BootOrder` to put it first, and deletes the old
+entry. Affected firmware refreshes its private default order on the next boot
+when the old entry is gone. The command uses standard UEFI operations only and
+never writes vendor variables. Reboot after running it, then check `status`.
+
+If the renumber does not stick, set `NVUnlock` first in firmware setup (on
+MSI: `Settings > Boot > UEFI Hard Disk Drive BBS Priorities > Boot Option #1 >
+NVUnlock > F10`).
+
+Reference: [Reefy A/B EFI boot findings and
+fix](https://github.com/reefyai/reefy/blob/main/docs/a-b-efi-boot-findings-and-fix.md)
+(fresh-entry renumbering on AMI/MSI firmware).
 
 ## Rollback
 
