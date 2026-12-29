@@ -1,0 +1,1390 @@
+#!/usr/bin/env python3
+"""omarchy-gpu-unlock: unified NVIDIA tensor unlock manager for Omarchy.
+
+Bridges two upstream projects behind one idempotent, update-safe manager:
+  * uefi: physicsdolphin/nv-uefi-unlocker pre-driver EFI loader (RTX 16/20/30/40)
+  * kmod: Zagitta/gpu-unlock kernel module in a self-managed Omarchy kernel
+
+Lifecycle:
+  install  -> detect host, stage the chosen backend, sign + manifest it, arm a
+              one-shot test boot (efibootmgr BootNext or bootctl OneShot) and
+              enable the boot/upgrade repair services.
+  reboot   -> the one-shot path runs.
+  verify --commit -> checks real boot evidence; on success makes the backend
+              persistent (BootOrder first for uefi, LoaderEntryDefault for kmod).
+              The enabled autocommit service runs this automatically after the
+              first test boot.
+  repair   -> idempotent repair of entry, signature, BootOrder, boot files.
+  rollback -> restores stock boot selection; --purge removes the backend.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+LIB = "/var/lib/omarchy-gpu-unlock"
+CONF = os.environ.get("OMARCHY_GPU_UNLOCK_CONF", "/etc/omarchy-gpu-unlock.conf")
+BOOT = "/boot"
+ESP_GU = "/boot/gpu-unlock"
+ESP_NV = "/boot/EFI/nvunlock"
+NV_LOADER_PATH = "\\EFI\\nvunlock\\BOOTX64.EFI"
+NV_LABEL = "NVUnlock"
+HOOK_DIR = "/usr/share/libalpm/hooks"
+UNIT_DIR = "/etc/systemd/system"
+SELF = "/usr/local/sbin/omarchy-gpu-unlock"
+LOG_FILE = "/var/log/omarchy-gpu-unlock.log"
+STATE_FILE = os.path.join(LIB, "state.json")
+
+PINS = {
+    "v2.3.0-rc5": {
+        "zip": "4456ffb4526dbe35a93a926cc3ee9695808239876ef16f52a493c64b561517fd",
+        "loader": "67fb9bec0985f20994f1c3d9cb2b74237523416db57f1e443d6e430b4bc7f670",
+        "rollback": False,
+    },
+    "v2.2.1": {
+        "zip": "581fb4106a884c38f5a3b5049dab4aef88f32c3c396c35744068806eac19584e",
+        "loader": "3aa2b2c36b2bcc51af8053718df68d5c696b4e7dcad472bd661d72e83deba976",
+        "rollback": True,
+    },
+}
+
+# nv-uefi-unlocker die-family routing (loader source asset_family()):
+#   ga102 = GA102/103/104/106/107 (RTX 30), ad102 = AD102/103/104/106/107
+#   (RTX 40), tu10x = TU102/104/106 (RTX 20).
+GA102_IDS = [
+    0x2200, 0x2203, 0x2204, 0x2205, 0x2206, 0x2207, 0x2208, 0x220A, 0x220D,
+    0x2216, 0x222B, 0x222F, 0x2414, 0x2480, 0x2482, 0x2483, 0x2484, 0x2486,
+    0x2487, 0x2488, 0x2489, 0x248A, 0x248C, 0x248D, 0x248E, 0x249C, 0x249D,
+    0x249F, 0x24A0, 0x24A4, 0x24AC, 0x24AD, 0x24AF, 0x24BF, 0x24C0, 0x24C7,
+    0x24C8, 0x24C9, 0x24DC, 0x24DD, 0x24DF, 0x24E0, 0x2501, 0x2503, 0x2504,
+    0x2505, 0x2507, 0x2508, 0x2509, 0x252F, 0x2544,
+]
+AD102_IDS = [
+    0x2684, 0x2685, 0x2689, 0x2702, 0x2704, 0x2705, 0x2709, 0x2757, 0x2782,
+    0x2783, 0x2786, 0x2803, 0x2805, 0x2882, 0x28A0, 0x28E0, 0x28E1,
+]
+TU10X_IDS = [
+    0x1E03, 0x1E04, 0x1E07, 0x1E2D, 0x1E2E, 0x1E81, 0x1E82, 0x1E84, 0x1E87,
+    0x1E89, 0x1EC2, 0x1EC7, 0x1F02, 0x1F03, 0x1F06, 0x1F07, 0x1F08, 0x1F42,
+    0x1F47,
+]
+GA100_IDS = [0x2082, 0x20B5, 0x20C2]
+
+NV_FAMILY_BY_ID = {}
+for _fam, _ids in (("ga102", GA102_IDS), ("ad102", AD102_IDS), ("tu10x", TU10X_IDS)):
+    for _id in _ids:
+        NV_FAMILY_BY_ID[_id] = _fam
+KMOD_ONLY_IDS = set(GA100_IDS)
+
+
+def eprint(*a):
+    print(*a, file=sys.stderr)
+
+
+def die(msg):
+    eprint("omarchy-gpu-unlock: " + msg)
+    sys.exit(1)
+
+
+def log(msg):
+    line = "%s %s" % (datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), msg)
+    try:
+        os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
+        with open(LOG_FILE, "a") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def run(cmd, check=True, capture=True, input_text=None):
+    r = subprocess.run(cmd, capture_output=capture, text=True, input=input_text)
+    if check and r.returncode != 0:
+        out = (r.stdout or "") + (r.stderr or "")
+        raise RuntimeError("command failed (%s): %s" % (" ".join(cmd), out.strip()[:600]))
+    return r
+
+
+def require_root():
+    if os.geteuid() != 0:
+        die("run as root (sudo)")
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def atomic_write(path, data, mode=0o600):
+    d = os.path.dirname(path)
+    os.makedirs(d, exist_ok=True)
+    if isinstance(data, str):
+        data = data.encode()
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    try:
+        os.chmod(tmp, mode)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def atomic_copy(src, dst, mode=0o600):
+    with open(src, "rb") as f:
+        atomic_write(dst, f.read(), mode)
+
+
+def read_json(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, obj, mode=0o600):
+    atomic_write(path, json.dumps(obj, indent=2, sort_keys=True) + "\n", mode)
+
+
+def load_state():
+    return read_json(STATE_FILE, {}) or {}
+
+
+def save_state(state):
+    os.makedirs(LIB, 0o755, exist_ok=True)
+    write_json(STATE_FILE, state, 0o600)
+
+
+def load_conf():
+    conf = {
+        "BACKEND": "auto",
+        "TARGETS": "all",
+        "LINUX_SRC": os.path.join(LIB, "linux"),
+        "GPU_UNLOCK_SRC": os.path.join(LIB, "gpu-unlock"),
+        "BUILD_USER": "",
+        "UEFI_VERSION": "v2.3.0-rc5",
+        "UEFI_ROLLBACK_VERSION": "v2.2.1",
+        "UEFI_CHAIN_TARGET": "",
+        "UEFI_AUTO_RUN": "5",
+        "UEFI_SIGN": "auto",
+        "DB_KEY": "/var/lib/sbctl/keys/db/db.key",
+        "DB_CERT": "/var/lib/sbctl/keys/db/db.pem",
+        "JOBS": "",
+    }
+    if os.path.isfile(CONF):
+        with open(CONF) as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                    v = v[1:-1]
+                conf[k] = v
+    return conf
+
+
+DEFAULT_CONF_TEXT = """# /etc/omarchy-gpu-unlock.conf -- unified omarchy-gpu-unlock configuration
+# Backend selection: auto | uefi | kmod
+#   auto = uefi when every NVIDIA GPU is supported by nv-uefi-unlocker
+#          (RTX 20/30/40), otherwise kmod when supported.
+BACKEND=auto
+# Value for the gpu_unlock.targets= kernel parameter (kmod backend).
+TARGETS=all
+# uefi backend: pinned upstream releases (SHA-256 pinned in omarchy-gpu-unlock).
+UEFI_VERSION=v2.3.0-rc5
+UEFI_ROLLBACK_VERSION=v2.2.1
+# Optional chainload override, e.g. \\EFI\\systemd\\systemd-bootx64.efi
+UEFI_CHAIN_TARGET=
+UEFI_AUTO_RUN=5
+# auto = sign the loader when sbctl db keys exist; fail if Secure Boot is on and keys are missing.
+UEFI_SIGN=auto
+# kmod backend paths.
+LINUX_SRC=/var/lib/omarchy-gpu-unlock/linux
+GPU_UNLOCK_SRC=/var/lib/omarchy-gpu-unlock/gpu-unlock
+# Non-root user used by the kernel source sync (git/makepkg).
+BUILD_USER=
+# Secure Boot keys used to sign vmlinuz, gpu_unlock.ko and the UEFI loader.
+#DB_KEY=/var/lib/sbctl/keys/db/db.key
+#DB_CERT=/var/lib/sbctl/keys/db/db.pem
+# Parallel kernel build jobs (default: nproc).
+#JOBS=8
+"""
+
+AUTOCOMMIT_UNIT = """[Unit]
+Description=omarchy-gpu-unlock: verify test boot and commit persistent boot
+After=local-fs.target omarchy-gpu-unlock-repair.service
+Wants=omarchy-gpu-unlock-repair.service
+ConditionPathExists=/var/lib/omarchy-gpu-unlock/state.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/omarchy-gpu-unlock verify --commit --auto
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+REPAIR_UNIT = """[Unit]
+Description=omarchy-gpu-unlock: repair boot entry, signature and staged files
+After=local-fs.target
+Before=omarchy-gpu-unlock-autocommit.service
+ConditionPathExists=/etc/omarchy-gpu-unlock.conf
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/omarchy-gpu-unlock repair --auto
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+REBUILD_HOOK = """[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = linux-omarchy
+
+[Action]
+Description = omarchy-gpu-unlock: rebuild gpu-unlock kernel when the kmod backend is active...
+When = PostTransaction
+Exec = /usr/local/sbin/omarchy-gpu-unlock hook-rebuild
+"""
+
+REPAIR_HOOK = """[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = systemd-boot
+Target = limine
+Target = sbctl
+
+[Action]
+Description = omarchy-gpu-unlock: repairing boot entry, signature and staged files...
+When = PostTransaction
+Exec = /usr/local/sbin/omarchy-gpu-unlock repair --auto
+"""
+
+
+# ---------------------------------------------------------------- detection
+
+def detect_gpus():
+    r = run(["lspci", "-D", "-nn", "-d", "10de:"], check=False)
+    gpus = []
+    for line in r.stdout.splitlines():
+        if not re.search(r"\[(0300|0302|0380)\]", line):
+            continue
+        m = re.match(r"^(\S+)\s+.*\[10de:([0-9a-fA-F]{4})\]", line)
+        if not m:
+            continue
+        did = int(m.group(2), 16)
+        nm = re.search(r"NVIDIA Corporation\s+(.*?)\s*\[10de:", line)
+        name = nm.group(1) if nm else ("NVIDIA 10de:%04x" % did)
+        fam = NV_FAMILY_BY_ID.get(did)
+        kmod_ok = fam is not None or did in KMOD_ONLY_IDS
+        gpus.append({
+            "bdf": m.group(1),
+            "id": "10de:%04x" % did,
+            "name": name,
+            "nv_family": fam,
+            "kmod": kmod_ok,
+        })
+    return gpus
+
+
+def detect_bootloader():
+    checks = [
+        ("systemd-boot", os.path.join(BOOT, "EFI/systemd/systemd-bootx64.efi"), "\\EFI\\systemd\\systemd-bootx64.efi"),
+        ("limine", os.path.join(BOOT, "EFI/limine/limine_x64.efi"), "\\EFI\\limine\\limine_x64.efi"),
+    ]
+    for name, path, chain in checks:
+        if os.path.isfile(path):
+            return {"name": name, "efi": path, "chain_target": chain}
+    for g in sorted(glob.glob(os.path.join(BOOT, "EFI/*/grubx64.efi"))):
+        rel = g[len(BOOT):].replace("/", "\\")
+        return {"name": "grub", "efi": g, "chain_target": rel}
+    fb = os.path.join(BOOT, "EFI/BOOT/BOOTX64.EFI")
+    if os.path.isfile(fb):
+        return {"name": "fallback", "efi": fb, "chain_target": "\\EFI\\BOOT\\BOOTX64.EFI"}
+    return {"name": "unknown", "efi": None, "chain_target": None}
+
+
+def sb_enabled():
+    for p in glob.glob("/sys/firmware/efi/efivars/SecureBoot-*"):
+        try:
+            with open(p, "rb") as f:
+                data = f.read()
+            if len(data) >= 5:
+                return data[4] == 1
+        except OSError:
+            return None
+    return None
+
+
+def esp_disk_part():
+    src = run(["findmnt", "-no", "SOURCE", "--target", BOOT]).stdout.strip().splitlines()[0]
+    src = src.split("[", 1)[0]
+    pk = run(["lsblk", "-no", "PKNAME", src]).stdout.strip().splitlines()[0]
+    pn = run(["lsblk", "-no", "PARTN", src]).stdout.strip().splitlines()[0]
+    return "/dev/" + pk, pn
+
+
+def efi_info():
+    r = run(["efibootmgr", "-v"], check=False)
+    info = {"current": None, "order": [], "bootnext": None, "entries": []}
+    for line in r.stdout.splitlines():
+        if line.startswith("BootCurrent:"):
+            info["current"] = line.split(":", 1)[1].strip().upper()
+        elif line.startswith("BootOrder:"):
+            info["order"] = [x.strip().upper() for x in line.split(":", 1)[1].split(",") if x.strip()]
+        elif line.startswith("BootNext:"):
+            info["bootnext"] = line.split(":", 1)[1].strip().upper()
+        else:
+            m = re.match(r"^Boot([0-9A-Fa-f]{4})(\*?)\s+(\S.*?)\t(.*)$", line)
+            if m:
+                info["entries"].append({
+                    "num": m.group(1).upper(),
+                    "active": m.group(2) == "*",
+                    "label": m.group(3),
+                    "devpath": m.group(4),
+                })
+    return info
+
+
+def find_uefi_entry(efi, loader_path):
+    want = loader_path.replace("/", "\\").casefold()
+    for ent in efi["entries"]:
+        m = re.search(r"(\\[A-Za-z0-9_.\\-]+\.efi)", ent["devpath"], re.I)
+        if m and m.group(1).casefold() == want:
+            return ent
+    return None
+
+
+def esp_file_for_efi_path(efi_path):
+    rel = efi_path.lstrip("\\/").replace("\\", "/")
+    cand = os.path.join(BOOT, rel)
+    if os.path.exists(cand):
+        return cand
+    # FAT is case-insensitive but Linux vfat lookup usually is too; fall back to a scan.
+    d = BOOT
+    for part in rel.split("/"):
+        try:
+            names = os.listdir(d)
+        except OSError:
+            return None
+        hit = None
+        for n in names:
+            if n.casefold() == part.casefold():
+                hit = n
+                break
+        if hit is None:
+            return None
+        d = os.path.join(d, hit)
+    return d
+
+
+# ------------------------------------------------------------- layout helpers
+
+def layout_files(root):
+    out = []
+    for d, _dirs, names in os.walk(root):
+        for n in names:
+            full = os.path.join(d, n)
+            out.append(os.path.relpath(full, root).replace(os.sep, "/"))
+    return sorted(out)
+
+
+def parse_tx_ini(text):
+    vals = {}
+    for raw in text.replace("\r", "\n").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            raise ValueError("tx.ini line without '=': %r" % line)
+        k, v = line.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if k in vals:
+            raise ValueError("tx.ini duplicate key: %s" % k)
+        vals[k] = v
+    return vals
+
+
+def verify_layout_dir(layout, version, families, chain_target, auto_run=None):
+    if version not in PINS:
+        die("unsupported nv-uefi version %s (pinned: %s)" % (version, ", ".join(sorted(PINS))))
+    if not os.path.isdir(layout):
+        die("layout directory not found: " + layout)
+    stick = read_json(os.path.join(layout, "nvuu-stick.json"))
+    if not stick or stick.get("project") != "nv-uefi-unlocker":
+        die("bad nvuu-stick.json in layout " + layout)
+    fams = set(str(stick.get("families", "")).replace(",", " ").split())
+    want = set(families)
+    if fams != want:
+        die("layout families %s do not match host families %s (in %s)" % (sorted(fams), sorted(want), layout))
+    tx_path = os.path.join(layout, "tx.ini")
+    if not os.path.isfile(tx_path):
+        die("layout is missing tx.ini: " + layout)
+    with open(tx_path) as f:
+        tx = parse_tx_ini(f.read())
+    got_chain = tx.get("chain_target", "")
+    if got_chain.casefold() != chain_target.casefold():
+        die("layout chain_target %r does not match %r" % (got_chain, chain_target))
+    if "i_know_what_i_am_doing" not in tx:
+        die("layout tx.ini is not armed (missing i_know_what_i_am_doing)")
+    try:
+        secs = int(tx["i_know_what_i_am_doing"])
+    except ValueError:
+        die("layout tx.ini has non-numeric i_know_what_i_am_doing")
+    if not (0 <= secs <= 30):
+        die("layout i_know_what_i_am_doing out of range 0..30")
+    if auto_run is not None and str(auto_run).isdigit() and secs != int(auto_run):
+        die("layout auto-run %d != configured %s" % (secs, auto_run))
+    for legacy in ("i_know_what_i_am_doing.txt", "chain-target.txt", "tx-quiet.txt", "tx-ultrafast.txt"):
+        if os.path.exists(os.path.join(layout, legacy)):
+            die("layout carries conflicting legacy marker " + legacy)
+    loader = os.path.join(layout, "EFI/BOOT/BOOTX64.EFI")
+    if not os.path.isfile(loader):
+        die("layout is missing EFI/BOOT/BOOTX64.EFI")
+    lsha = sha256_file(loader)
+    if lsha != PINS[version]["loader"]:
+        die("layout loader sha256 %s != pinned upstream loader %s for %s" % (lsha, PINS[version]["loader"], version))
+    for rel in layout_files(layout):
+        full = os.path.join(layout, rel)
+        if os.path.getsize(full) == 0:
+            die("layout file is empty: " + rel)
+    return layout_files(layout)
+
+
+def cache_layout(layout, version, families, chain_target):
+    root = os.path.join(LIB, "nv-uefi", version)
+    dst = os.path.join(root, "layout")
+    os.makedirs(os.path.dirname(root), 0o755, exist_ok=True)
+    if os.path.exists(root):
+        shutil.rmtree(root)
+    os.makedirs(dst, 0o700, exist_ok=True)
+    manifest = {}
+    for rel in layout_files(layout):
+        src = os.path.join(layout, rel)
+        out = os.path.join(dst, rel)
+        os.makedirs(os.path.dirname(out), 0o700, exist_ok=True)
+        atomic_copy(src, out, 0o600)
+        manifest[rel] = sha256_file(out)
+    write_json(os.path.join(root, "MANIFEST.json"), {
+        "version": version,
+        "families": sorted(families),
+        "chain_target": chain_target,
+        "files": manifest,
+    }, 0o600)
+    return dst, manifest
+
+
+def verify_cache_layout(version):
+    root = os.path.join(LIB, "nv-uefi", version)
+    cache = os.path.join(root, "layout")
+    man = read_json(os.path.join(root, "MANIFEST.json"))
+    if not man or not os.path.isdir(cache):
+        return False, "cache missing for " + version
+    for rel, want in man.get("files", {}).items():
+        p = os.path.join(cache, rel)
+        if not os.path.isfile(p) or sha256_file(p) != want:
+            return False, "cache file mismatch: " + rel
+    return True, "ok"
+
+
+def have_db_keys(conf):
+    return os.path.isfile(conf["DB_KEY"]) and os.path.isfile(conf["DB_CERT"])
+
+
+def sign_loader(conf, unsigned, out_path):
+    sign = conf.get("UEFI_SIGN", "auto")
+    have = have_db_keys(conf)
+    sb = sb_enabled()
+    if sign == "never":
+        if sb:
+            die("Secure Boot is enabled; UEFI_SIGN=never would install an untrusted loader")
+        atomic_copy(unsigned, out_path, 0o600)
+        return
+    if not have:
+        if sb or sign == "always":
+            die("Secure Boot is enabled (or UEFI_SIGN=always) but sbctl db key/cert are missing")
+        atomic_copy(unsigned, out_path, 0o600)
+        return
+    tmp = out_path + ".tmp"
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+    run(["sbsign", "--key", conf["DB_KEY"], "--cert", conf["DB_CERT"], "--output", tmp, unsigned])
+    run(["sbverify", "--cert", conf["DB_CERT"], tmp])
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, out_path)
+
+
+def verify_loader_sig(conf, loader):
+    if not os.path.isfile(loader):
+        return False, "loader missing"
+    cert = conf["DB_CERT"]
+    if not os.path.isfile(cert):
+        return (sb_enabled() is not True), "db cert missing"
+    r = run(["sbverify", "--cert", cert, loader], check=False)
+    return r.returncode == 0, "sbverify rc=%d" % r.returncode
+
+
+# --------------------------------------------------------------- efi entries
+
+def clear_bootctl_overrides():
+    for var, cmd in (("LoaderEntryOneShot", ["bootctl", "set-oneshot"]),
+                     ("LoaderEntryDefault", ["bootctl", "set-default"])):
+        if glob.glob("/sys/firmware/efi/efivars/%s-*" % var):
+            r = run(cmd, check=False)
+            log("cleared %s (rc=%d)" % (var, r.returncode))
+
+
+def ensure_nv_entry():
+    efi = efi_info()
+    ent = find_uefi_entry(efi, NV_LOADER_PATH)
+    if ent is None:
+        disk, part = esp_disk_part()
+        r = run(["efibootmgr", "-c", "-d", disk, "-p", str(part), "-L", NV_LABEL, "-l", NV_LOADER_PATH])
+        log("created UEFI entry on %s part %s: %s" % (disk, part, (r.stdout or "").strip().replace("\n", " ")[:200]))
+        efi = efi_info()
+        ent = find_uefi_entry(efi, NV_LOADER_PATH)
+        if ent is None:
+            die("efibootmgr entry creation failed")
+        if not ent["active"]:
+            run(["efibootmgr", "-b", ent["num"], "-a"], check=False)
+            efi = efi_info()
+            ent = find_uefi_entry(efi, NV_LOADER_PATH) or ent
+    if ent["num"] not in efi["order"]:
+        new_order = efi["order"] + [ent["num"]]
+        run(["efibootmgr", "-o", ",".join(new_order)])
+    return ent["num"]
+
+
+def commit_nv_first(bootnum):
+    efi = efi_info()
+    order = [bootnum] + [x for x in efi["order"] if x != bootnum]
+    run(["efibootmgr", "-o", ",".join(order)])
+    run(["efibootmgr", "-N"], check=False)
+    return order
+
+
+def remove_nv_from_order(bootnum):
+    efi = efi_info()
+    order = [x for x in efi["order"] if x != bootnum]
+    if order:
+        run(["efibootmgr", "-o", ",".join(order)])
+    run(["efibootmgr", "-N"], check=False)
+    return order
+
+
+# --------------------------------------------------------------- support files
+
+def install_support_files():
+    os.makedirs(UNIT_DIR, exist_ok=True)
+    os.makedirs(HOOK_DIR, exist_ok=True)
+    atomic_write(os.path.join(UNIT_DIR, "omarchy-gpu-unlock-autocommit.service"), AUTOCOMMIT_UNIT, 0o644)
+    atomic_write(os.path.join(UNIT_DIR, "omarchy-gpu-unlock-repair.service"), REPAIR_UNIT, 0o644)
+    atomic_write(os.path.join(HOOK_DIR, "95-omarchy-gpu-unlock-rebuild.hook"), REBUILD_HOOK, 0o644)
+    atomic_write(os.path.join(HOOK_DIR, "96-omarchy-gpu-unlock-repair.hook"), REPAIR_HOOK, 0o644)
+    if os.path.isdir("/run/systemd/system"):
+        run(["systemctl", "daemon-reload"], check=False)
+        r = run(["systemctl", "enable", "omarchy-gpu-unlock-autocommit.service", "omarchy-gpu-unlock-repair.service"], check=False)
+        if r.returncode != 0:
+            log("systemctl enable failed: " + (r.stderr or r.stdout or "").strip()[:200])
+
+
+def helper(name):
+    for p in (os.path.join("/usr/local/sbin", name),
+              os.path.join(os.path.dirname(os.path.realpath(__file__)), name)):
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    die("missing helper: %s" % name)
+
+
+# ------------------------------------------------------------------- install
+
+def choose_backend(gpus, bl):
+    if not gpus:
+        die("no NVIDIA display GPU found")
+    if all(g["nv_family"] for g in gpus):
+        return "uefi"
+    if all(g["kmod"] for g in gpus) and bl["name"] == "systemd-boot":
+        return "kmod"
+    die("cannot auto-select a backend for GPUs %s on bootloader %s; set BACKEND=uefi|kmod" %
+        ([g["id"] for g in gpus], bl["name"]))
+
+
+def ensure_layout(version, families, chain, conf, provided=None):
+    if provided:
+        verify_layout_dir(provided, version, families, chain, auto_run=conf.get("UEFI_AUTO_RUN"))
+        return provided
+    out = tempfile.mkdtemp(prefix="omarchy-gpu-unlock-layout-")
+    shutil.rmtree(out)
+    run([helper("omarchy-gpu-unlock-uefi-layout"), "--version", version,
+         "--families", ",".join(families), "--chain-target", chain,
+         "--auto-run", str(conf.get("UEFI_AUTO_RUN", "5")), "--out", out])
+    verify_layout_dir(out, version, families, chain, auto_run=conf.get("UEFI_AUTO_RUN"))
+    return out
+
+
+def install_esp_layout(version, cache, signed_dest, root_dest=BOOT, rollback=False):
+    """Copy cached layout to the ESP. For rollback, everything stays in signed_dest's dir."""
+    manifest = read_json(os.path.join(LIB, "nv-uefi", version, "MANIFEST.json"))
+    if not manifest:
+        die("cache manifest missing for " + version)
+    root_files = {}
+    names = [rel for rel in layout_files(cache) if not rel.startswith("EFI/")]
+    for rel in names:
+        if "/" in rel:
+            die("unexpected nested file in layout root: " + rel)
+        dst = os.path.join(root_dest, rel)
+        if rollback:
+            os.makedirs(os.path.dirname(dst), 0o700, exist_ok=True)
+        atomic_copy(os.path.join(cache, rel), dst, 0o600)
+        root_files[rel] = sha256_file(dst)
+    if not rollback:
+        keep = set(names)
+        for entry in os.listdir(BOOT):
+            if entry in keep:
+                continue
+            if re.match(r"^(booter_load_.*\.bin|fwimage_.*\.bin|fwsignature_.*\.bin|gsp_boot.*\.bin|scrubber_ad10x\.bin|v67-.*\.bin)$", entry):
+                try:
+                    os.unlink(os.path.join(BOOT, entry))
+                except OSError:
+                    pass
+        for legacy in ("i_know_what_i_am_doing.txt", "chain-target.txt", "tx-quiet.txt", "tx-ultrafast.txt"):
+            p = os.path.join(BOOT, legacy)
+            if os.path.exists(p):
+                os.unlink(p)
+    loader_src = os.path.join(cache, "EFI/BOOT/BOOTX64.EFI")
+    sign_loader(load_conf(), loader_src, signed_dest)
+    return root_files
+
+
+def install_uefi(args, conf, gpus, bl):
+    families = sorted({g["nv_family"] for g in gpus if g["nv_family"]})
+    if args.families:
+        families = sorted(x.strip() for x in args.families.split(",") if x.strip())
+    if not families:
+        die("no nv-uefi-supported GPU families detected")
+    chain = args.chain_target or conf.get("UEFI_CHAIN_TARGET") or bl["chain_target"]
+    if not chain:
+        die("cannot determine the chainload target; set UEFI_CHAIN_TARGET")
+    if not os.path.isfile(esp_file_for_efi_path(chain) or ""):
+        die("chain target %s is not present on the ESP" % chain)
+    version = conf.get("UEFI_VERSION", "v2.3.0-rc5")
+    rversion = conf.get("UEFI_ROLLBACK_VERSION", "v2.2.1")
+    for v in (version, rversion):
+        if v not in PINS:
+            die("unsupported pinned version " + v)
+    if version == rversion:
+        die("active and rollback versions must differ")
+    log("install uefi: families=%s version=%s rollback=%s chain=%s" % (families, version, rversion, chain))
+
+    os.makedirs(LIB, 0o755, exist_ok=True)
+    os.chmod(LIB, 0o755)
+    active_layout = ensure_layout(version, families, chain, conf, args.layout_dir)
+    rollback_layout = ensure_layout(rversion, families, chain, conf, args.rollback_dir)
+    cache_active, _ = cache_layout(active_layout, version, families, chain)
+    cache_rollback, _ = cache_layout(rollback_layout, rversion, families, chain)
+    if args.layout_dir is None and active_layout.startswith("/tmp/"):
+        shutil.rmtree(active_layout, ignore_errors=True)
+    if args.rollback_dir is None and rollback_layout.startswith("/tmp/"):
+        shutil.rmtree(rollback_layout, ignore_errors=True)
+
+    os.makedirs(ESP_NV, 0o700, exist_ok=True)
+    root_files = install_esp_layout(version, cache_active, os.path.join(ESP_NV, "BOOTX64.EFI"))
+    signed_loader = os.path.join(ESP_NV, "BOOTX64.EFI")
+    ok, why = verify_loader_sig(conf, signed_loader)
+    if not ok:
+        die("signed loader verification failed: " + why)
+    rollback_dir = os.path.join(ESP_NV, "%s-rollback" % rversion)
+    if os.path.exists(rollback_dir):
+        shutil.rmtree(rollback_dir)
+    os.makedirs(rollback_dir, 0o700, exist_ok=True)
+    install_esp_layout(rversion, cache_rollback, os.path.join(rollback_dir, "EFI/BOOT/BOOTX64.EFI"), root_dest=rollback_dir, rollback=True)
+    ok, why = verify_loader_sig(conf, os.path.join(rollback_dir, "EFI/BOOT/BOOTX64.EFI"))
+    if not ok:
+        die("rollback loader verification failed: " + why)
+
+    install_info = {
+        "version": version,
+        "rollback_version": rversion,
+        "families": families,
+        "chain_target": chain,
+        "root_files": root_files,
+        "loader_sha256": sha256_file(signed_loader),
+        "unsigned_loader_sha256": sha256_file(os.path.join(cache_active, "EFI/BOOT/BOOTX64.EFI")),
+        "rollback_dir": rollback_dir,
+        "installed_at": now_iso(),
+    }
+    write_json(os.path.join(ESP_NV, "install.json"), install_info, 0o600)
+    os.sync()
+
+    bootnum = ensure_nv_entry()
+    clear_bootctl_overrides()
+
+    state = load_state() or {}
+    state.update({
+        "schema": 2,
+        "backend": "uefi",
+        "phase": "testing",
+        "installed_at": now_iso(),
+        "bootloader": bl["name"],
+        "gpus": gpus,
+        "db_cert_sha256": sha256_file(conf["DB_CERT"]) if os.path.isfile(conf["DB_CERT"]) else None,
+    })
+    state["uefi"] = {
+        "version": version,
+        "rollback_version": rversion,
+        "families": families,
+        "chain_target": chain,
+        "bootnum": bootnum,
+        "root_files": root_files,
+        "loader_sha256": sha256_file(signed_loader),
+        "rollback_dir": rollback_dir,
+    }
+    state["last_verify"] = None
+    save_state(state)
+    if not args.no_arm:
+        run(["efibootmgr", "-n", bootnum])
+        log("armed one-shot test boot: BootNext=%s" % bootnum)
+    install_support_files()
+    print("installed uefi backend: version=%s rollback=%s families=%s bootnum=Boot%s chain=%s" %
+          (version, rversion, ",".join(families), bootnum, chain))
+    if args.no_arm:
+        print("not armed (--no-arm); run: efibootmgr -n %s" % bootnum)
+    else:
+        print("one-shot test armed: reboot now; after boot run: sudo omarchy-gpu-unlock verify --commit (also runs automatically on first boot)")
+    return 0
+
+
+# --------------------------------------------------------------------- kmod
+
+def installed_kmod_release():
+    r = run(["pacman", "-Q", "linux-omarchy"], check=False)
+    if r.returncode != 0:
+        return None
+    ver = r.stdout.split()[1]
+    ver = ver.split(":", 1)[-1]
+    return ver + "-omarchy"
+
+
+def kmod_entry_options(conf):
+    return "/proc/cmdline"
+
+
+def kmod_artifact_state(conf):
+    rel = installed_kmod_release()
+    entry = os.path.join(BOOT, "loader/entries/gpu-unlock.conf")
+    vml = os.path.join(ESP_GU, "vmlinuz")
+    init = os.path.join(ESP_GU, "initramfs.img")
+    ok = all(os.path.isfile(p) for p in (entry, vml, init))
+    version_ok = False
+    if ok:
+        txt = open(entry, errors="ignore").read()
+        m = re.search(r"^version\s+(\S+)", txt, re.M)
+        version_ok = bool(rel and m and m.group(1) == rel)
+    sig_ok, why = (False, "vmlinuz missing")
+    if os.path.isfile(vml):
+        sig_ok, why = verify_loader_sig(conf, vml)
+    return {"release": rel, "entry": entry, "vmlinuz": vml, "initramfs": init,
+            "present": ok, "version_ok": version_ok, "sig_ok": sig_ok, "sig_detail": why}
+
+
+def install_kmod(args, conf, gpus, bl):
+    if bl["name"] != "systemd-boot":
+        die("kmod backend requires systemd-boot; this host uses %s" % bl["name"])
+    for k in ("LINUX_SRC", "GPU_UNLOCK_SRC"):
+        if not conf.get(k):
+            die("set %s in %s" % (k, CONF))
+    a = kmod_artifact_state(conf)
+    need_build = args.rebuild or not (a["present"] and a["version_ok"] and (a["sig_ok"] or sb_enabled() is False))
+    if need_build:
+        sync = helper("omarchy-gpu-unlock-kernel-sync")
+        run([sync])
+        builder = helper("omarchy-gpu-unlock-build")
+        run([builder], capture=False)
+        a = kmod_artifact_state(conf)
+    if not (a["present"] and a["version_ok"]):
+        die("kmod artifacts are missing or stale for %s" % a["release"])
+    if sb_enabled() and not a["sig_ok"]:
+        die("vmlinuz signature verification failed: " + a["sig_detail"])
+    if os.path.isfile(conf["DB_CERT"]):
+        ok, why = verify_loader_sig(conf, a["vmlinuz"])
+        if not ok:
+            die("vmlinuz signature verification failed: " + why)
+
+    # Deactivate any staged UEFI one-shot / BootOrder priority.
+    efi = efi_info()
+    ent = find_uefi_entry(efi, NV_LOADER_PATH)
+    if ent:
+        efi = efi_info()
+        run(["efibootmgr", "-N"], check=False)
+        if efi["order"] and efi["order"][0] == ent["num"]:
+            order = [x for x in efi["order"] if x != ent["num"]] + [ent["num"]]
+            run(["efibootmgr", "-o", ",".join(order)])
+    clear_bootctl_overrides()
+
+    state = load_state() or {}
+    state.update({
+        "schema": 2,
+        "backend": "kmod",
+        "phase": "testing",
+        "installed_at": now_iso(),
+        "bootloader": bl["name"],
+        "gpus": gpus,
+        "db_cert_sha256": sha256_file(conf["DB_CERT"]) if os.path.isfile(conf["DB_CERT"]) else None,
+    })
+    state["kmod"] = {
+        "kver": a["release"],
+        "entry": "gpu-unlock.conf",
+        "vmlinuz_sha256": sha256_file(a["vmlinuz"]),
+        "initramfs_sha256": sha256_file(a["initramfs"]),
+    }
+    state["last_verify"] = None
+    save_state(state)
+    if not args.no_arm:
+        run(["bootctl", "set-oneshot", "gpu-unlock.conf"])
+    install_support_files()
+    print("installed kmod backend: kernel=%s entry=gpu-unlock.conf" % a["release"])
+    if not args.no_arm:
+        print("one-shot test armed via bootctl OneShot; reboot, then run: sudo omarchy-gpu-unlock verify --commit")
+    return 0
+
+
+# ------------------------------------------------------------------- verify
+
+def btime():
+    try:
+        with open("/proc/stat") as f:
+            for line in f:
+                if line.startswith("btime "):
+                    return int(line.split()[1])
+    except OSError:
+        pass
+    return 0
+
+
+def uefi_evidence(state, conf, gpus):
+    checks = []
+
+    def add(name, ok, detail=""):
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+        return ok
+
+    ue = state.get("uefi", {})
+    n_targets = len([g for g in gpus if g.get("nv_family")]) or len(gpus)
+    log_path = os.path.join(BOOT, "loader.log")
+    add("loader.log exists", os.path.isfile(log_path), log_path)
+    txt = ""
+    fresh = False
+    if os.path.isfile(log_path):
+        try:
+            st = os.stat(log_path)
+            fresh = st.st_mtime >= btime() - 120
+            with open(log_path, "rb") as f:
+                data = f.read()
+            txt = data.decode("utf-8", "replace")
+        except OSError as e:
+            add("loader.log readable", False, str(e))
+    add("loader.log is from this boot", fresh, "mtime=%s btime=%s" % (
+        int(os.stat(log_path).st_mtime) if os.path.isfile(log_path) else None, btime()))
+    if txt:
+        bad = ("TX: FINAL: 0 card(s) unlocked" in txt) or ("\\tx.ini refused" in txt)
+        add("no loader refusal", not bad)
+        handoffs = len(re.findall(r"HANDOFF-OUT:", txt))
+        done = ("TX: FINAL: transaction complete" in txt or
+                "SELECTOR RESULT: transaction complete" in txt or
+                handoffs >= n_targets)
+        add("transaction complete", done, "handoff_lines=%d" % handoffs)
+        proc = [int(x) for x in re.findall(r"TX: multi-GPU pass complete \((\d+) target\(s\) processed\)", txt)]
+        n_proc = proc[-1] if proc else handoffs
+        add("all target GPUs processed", n_proc >= n_targets, "processed=%d expected=%d" % (n_proc, n_targets))
+        ss = txt.count("SS0=0x88888888")
+        add("selector override SS0=0x88888888", ss >= n_targets, "count=%d expected>=%d" % (ss, n_targets))
+    sig_ok, why = verify_loader_sig(conf, os.path.join(ESP_NV, "BOOTX64.EFI"))
+    add("UEFI loader signature trusted by db", sig_ok, why)
+    chain = ue.get("chain_target", "")
+    cpath = esp_file_for_efi_path(chain) if chain else None
+    add("chain target exists", bool(cpath), chain)
+    # files still match install hashes
+    bad_files = []
+    for rel, want in (ue.get("root_files") or {}).items():
+        p = os.path.join(BOOT, rel)
+        if not os.path.isfile(p) or sha256_file(p) != want:
+            bad_files.append(rel)
+    add("ESP layout files match manifest", not bad_files, ",".join(bad_files))
+    efi = efi_info()
+    ent = find_uefi_entry(efi, NV_LOADER_PATH)
+    add("NVUnlock UEFI entry exists", ent is not None, ent["num"] if ent else "")
+    return all(c["ok"] for c in checks), checks
+
+
+def kmod_evidence(state, conf, gpus):
+    checks = []
+
+    def add(name, ok, detail=""):
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+        return ok
+
+    cmdline = open("/proc/cmdline").read() if os.path.isfile("/proc/cmdline") else ""
+    add("gpu_unlock.targets on kernel cmdline", "gpu_unlock.targets=" in cmdline,
+        re.search(r"gpu_unlock\.targets=\S+", cmdline).group(0) if "gpu_unlock.targets=" in cmdline else "")
+    add("gpu_unlock module loaded", os.path.isdir("/sys/module/gpu_unlock"))
+    jr = run(["journalctl", "-k", "-b", "--no-pager"], check=False)
+    jtxt = jr.stdout or ""
+    lines = [l for l in jtxt.splitlines() if "gpu_unlock" in l]
+    add("kernel log has gpu_unlock messages", bool(lines), "%d line(s)" % len(lines))
+    fail_pat = re.compile(r"(table failure|no supported card|failed|rejected|error)", re.I)
+    add("no gpu_unlock failure lines", not any(fail_pat.search(l) for l in lines))
+    ok_lines = [l for l in lines if re.search(r"(unlock.*(complete|done|success)|unlocked|stage=done|stage=unlocked)", l, re.I)]
+    add("unlock completion in kernel log", bool(ok_lines), "%d line(s)" % len(ok_lines))
+    try:
+        taint = int(open("/proc/sys/kernel/tainted").read().strip())
+    except OSError:
+        taint = -1
+    add("kernel taint only out-of-tree", taint >= 0 and (taint & ~(4096 | 8192)) == 0, str(taint))
+    k = state.get("kmod", {})
+    vml = os.path.join(ESP_GU, "vmlinuz")
+    ok, why = verify_loader_sig(conf, vml)
+    add("custom vmlinuz signature trusted by db", ok, why)
+    ent = os.path.join(BOOT, "loader/entries/gpu-unlock.conf")
+    add("gpu-unlock boot entry exists", os.path.isfile(ent))
+    return all(c["ok"] for c in checks), checks
+
+
+def print_checks(checks):
+    for c in checks:
+        print("  [%s] %s%s" % ("PASS" if c["ok"] else "FAIL", c["name"],
+                               (" -- " + c["detail"]) if c["detail"] else ""))
+
+
+def cmd_verify(args):
+    require_root()
+    conf = load_conf()
+    state = load_state()
+    backend = state.get("backend")
+    if not backend:
+        if args.auto:
+            return 0
+        die("no installed backend; run: sudo omarchy-gpu-unlock install")
+    if state.get("phase") == "committed" and args.commit:
+        print("already committed: backend=%s" % backend)
+        return 0
+    gpus = state.get("gpus") or detect_gpus()
+    if backend == "uefi":
+        ok, checks = uefi_evidence(state, conf, gpus)
+    elif backend == "kmod":
+        ok, checks = kmod_evidence(state, conf, gpus)
+    else:
+        die("unknown backend in state: %s" % backend)
+    if not args.auto:
+        print("verify backend=%s phase=%s:" % (backend, state.get("phase")))
+        print_checks(checks)
+    state["last_verify"] = {"at": now_iso(), "ok": ok, "checks": checks}
+    if not ok:
+        save_state(state)
+        log("verify %s failed: %s" % (backend, "; ".join("%s=%s" % (c["name"], c["ok"]) for c in checks if not c["ok"])))
+        return 0 if args.auto else 1
+    if args.commit:
+        if backend == "uefi":
+            bootnum = state.get("uefi", {}).get("bootnum") or (find_uefi_entry(efi_info(), NV_LOADER_PATH) or {}).get("num")
+            if not bootnum:
+                die("cannot find NVUnlock UEFI entry")
+            order = commit_nv_first(bootnum)
+            state["uefi"]["bootnum"] = bootnum
+            state["uefi"]["boot_order_committed"] = order
+        else:
+            run(["bootctl", "set-default", "gpu-unlock.conf"])
+            clear_bootctl_overrides()
+            # Re-assert the default after clearing (clear_bootctl_overrides removes LoaderEntryDefault).
+            run(["bootctl", "set-default", "gpu-unlock.conf"])
+        state["phase"] = "committed"
+        state["committed_at"] = now_iso()
+    save_state(state)
+    log("verify %s ok%s" % (backend, "; committed" if args.commit else ""))
+    if args.auto and args.commit:
+        print("omarchy-gpu-unlock: verified and committed backend=%s" % backend)
+    return 0
+
+
+# ------------------------------------------------------------------- repair
+
+def restore_esp_from_cache(state, conf):
+    ue = state.get("uefi", {})
+    version = ue.get("version")
+    ok, why = verify_cache_layout(version or "")
+    if not ok:
+        log("repair uefi: cache unusable: " + why)
+        return False
+    cache = os.path.join(LIB, "nv-uefi", version, "layout")
+    man = read_json(os.path.join(LIB, "nv-uefi", version, "MANIFEST.json"))
+    changed = False
+    for rel, want in (ue.get("root_files") or {}).items():
+        p = os.path.join(BOOT, rel)
+        cur = sha256_file(p) if os.path.isfile(p) else None
+        if cur != want:
+            atomic_copy(os.path.join(cache, rel), p, 0o600)
+            log("repair uefi: restored /boot/%s from cache" % rel)
+            changed = True
+    signed = os.path.join(ESP_NV, "BOOTX64.EFI")
+    sig_ok, _ = verify_loader_sig(conf, signed)
+    want_loader = ue.get("loader_sha256")
+    if (not os.path.isfile(signed)) or (not sig_ok) or (want_loader and sha256_file(signed) != want_loader):
+        # A rotated db key means the old hash is wrong but a fresh signature is valid.
+        sign_loader(conf, os.path.join(cache, "EFI/BOOT/BOOTX64.EFI"), signed)
+        ue["loader_sha256"] = sha256_file(signed)
+        log("repair uefi: re-signed and restored loader")
+        changed = True
+    # rollback dir
+    rver = ue.get("rollback_version")
+    rdir = ue.get("rollback_dir") or os.path.join(ESP_NV, "%s-rollback" % rver)
+    rok, _ = verify_loader_sig(conf, os.path.join(rdir, "EFI/BOOT/BOOTX64.EFI"))
+    if not rok and rver:
+        okr, _ = verify_cache_layout(rver)
+        if okr:
+            rcache = os.path.join(LIB, "nv-uefi", rver, "layout")
+            os.makedirs(rdir, 0o700, exist_ok=True)
+            install_esp_layout(rver, rcache, os.path.join(rdir, "EFI/BOOT/BOOTX64.EFI"), root_dest=rdir, rollback=True)
+            log("repair uefi: restored rollback layout %s" % rver)
+            changed = True
+    if changed:
+        write_json(os.path.join(ESP_NV, "install.json"), {
+            "version": version, "rollback_version": rver,
+            "families": ue.get("families"), "chain_target": ue.get("chain_target"),
+            "root_files": ue.get("root_files"), "loader_sha256": ue.get("loader_sha256"),
+            "installed_at": ue.get("installed_at") or now_iso(),
+        }, 0o600)
+    return True
+
+
+def repair_uefi(state, conf):
+    ue = state.setdefault("uefi", {})
+    restore_esp_from_cache(state, conf)
+    efi = efi_info()
+    ent = find_uefi_entry(efi, NV_LOADER_PATH)
+    if ent is None:
+        bootnum = ensure_nv_entry()
+        ue["bootnum"] = bootnum
+        log("repair uefi: recreated UEFI entry Boot%s" % bootnum)
+    else:
+        bootnum = ent["num"]
+    efi = efi_info()
+    phase = state.get("phase")
+    if phase == "committed":
+        order = [bootnum] + [x for x in efi["order"] if x != bootnum]
+        if efi["order"] != order:
+            run(["efibootmgr", "-o", ",".join(order)])
+            log("repair uefi: restored BootOrder priority for Boot%s" % bootnum)
+        if efi.get("bootnext"):
+            run(["efibootmgr", "-N"], check=False)
+    elif phase in ("testing", "staged"):
+        if bootnum not in efi["order"]:
+            run(["efibootmgr", "-o", ",".join(efi["order"] + [bootnum])])
+            log("repair uefi: appended Boot%s to BootOrder" % bootnum)
+        if phase == "testing" and not os.path.exists(os.path.join(LIB, "nv-uefi", ue.get("version", ""), "layout")):
+            log("repair uefi: warning: cache layout missing")
+    elif phase == "rolled_back":
+        if bootnum in efi["order"]:
+            remove_nv_from_order(bootnum)
+            log("repair uefi: kept Boot%s out of BootOrder (rolled back)" % bootnum)
+
+
+def repair_kmod(state, conf):
+    a = kmod_artifact_state(conf)
+    phase = state.get("phase")
+    if phase == "committed":
+        if not (a["present"] and a["version_ok"] and a["sig_ok"]):
+            log("repair kmod: artifacts missing/stale/unsigned (entry=%s version_ok=%s sig_ok=%s)" %
+                (a["present"], a["version_ok"], a["sig_ok"]))
+            return
+        # Make sure the custom entry is the persistent default.
+        efi = efi_info()
+        _ = efi
+        run(["bootctl", "set-default", "gpu-unlock.conf"], check=False)
+    elif phase == "rolled_back":
+        for var in glob.glob("/sys/firmware/efi/efivars/LoaderEntryDefault-*"):
+            _ = var
+            run(["bootctl", "set-default"], check=False)
+
+
+def cmd_repair(args):
+    require_root()
+    state = load_state()
+    if not state.get("backend"):
+        return 0
+    conf = load_conf()
+    try:
+        if state["backend"] == "uefi":
+            repair_uefi(state, conf)
+        elif state["backend"] == "kmod":
+            repair_kmod(state, conf)
+        save_state(state)
+    except Exception as e:  # repair must not break package transactions or boot
+        log("repair failed: %s" % e)
+        if not args.auto:
+            eprint("repair failed: %s" % e)
+            return 1
+    return 0
+
+
+# ------------------------------------------------------------------ rollback
+
+def cmd_rollback(args):
+    require_root()
+    conf = load_conf()
+    state = load_state()
+    backend = state.get("backend")
+    if not backend:
+        print("nothing installed")
+        return 0
+    if backend == "uefi":
+        ue = state.get("uefi", {})
+        num = ue.get("bootnum") or ((find_uefi_entry(efi_info(), NV_LOADER_PATH) or {}).get("num"))
+        if num:
+            remove_nv_from_order(num)
+        run(["efibootmgr", "-N"], check=False)
+        if args.purge:
+            for rel in (ue.get("root_files") or {}):
+                p = os.path.join(BOOT, rel)
+                if os.path.isfile(p):
+                    os.unlink(p)
+            shutil.rmtree(ESP_NV, ignore_errors=True)
+            shutil.rmtree(os.path.join(LIB, "nv-uefi"), ignore_errors=True)
+    elif backend == "kmod":
+        clear_bootctl_overrides()
+        if args.purge:
+            for p in (os.path.join(ESP_GU, "vmlinuz"), os.path.join(ESP_GU, "initramfs.img"),
+                      os.path.join(BOOT, "loader/entries/gpu-unlock.conf")):
+                if os.path.isfile(p):
+                    os.unlink(p)
+            shutil.rmtree(ESP_GU, ignore_errors=True)
+    if args.purge:
+        for f in ("omarchy-gpu-unlock-autocommit.service", "omarchy-gpu-unlock-repair.service"):
+            p = os.path.join(UNIT_DIR, f)
+            if os.path.isfile(p):
+                if os.path.isdir("/run/systemd/system"):
+                    run(["systemctl", "disable", "--now", f], check=False)
+                os.unlink(p)
+        for f in ("95-omarchy-gpu-unlock-rebuild.hook", "96-omarchy-gpu-unlock-repair.hook"):
+            p = os.path.join(HOOK_DIR, f)
+            if os.path.isfile(p):
+                os.unlink(p)
+        if os.path.isdir("/run/systemd/system"):
+            run(["systemctl", "daemon-reload"], check=False)
+        if os.path.isfile(STATE_FILE):
+            os.unlink(STATE_FILE)
+        print("purged backend %s" % backend)
+    else:
+        state["phase"] = "rolled_back"
+        save_state(state)
+        print("rolled back to stock boot selection; files kept for re-activation")
+    return 0
+
+
+# ------------------------------------------------------------------- status
+
+def cmd_status(args):
+    conf = load_conf()
+    state = load_state()
+    gpus = detect_gpus()
+    bl = detect_bootloader()
+    sb = sb_enabled()
+    print("omarchy-gpu-unlock status")
+    print("  GPUs (%d):" % len(gpus))
+    for g in gpus:
+        print("    %s %s  %-28s nv-uefi-family=%s kmod=%s" %
+              (g["bdf"], g["id"], g["name"], g["nv_family"] or "-", "yes" if g["kmod"] else "no"))
+    policy = None
+    try:
+        if all(g["nv_family"] for g in gpus):
+            policy = "uefi"
+        elif all(g["kmod"] for g in gpus) and bl["name"] == "systemd-boot":
+            policy = "kmod"
+    except Exception:
+        pass
+    print("  backend: configured=%s policy=%s active=%s phase=%s" %
+          (conf.get("BACKEND"), policy or "none", state.get("backend", "none"), state.get("phase", "none")))
+    print("  platform: SecureBoot=%s bootloader=%s chain_target=%s" %
+          ({True: "enabled", False: "disabled", None: "unknown"}[sb], bl["name"], bl["chain_target"] or "-"))
+    try:
+        disk, part = esp_disk_part()
+        print("  ESP: /boot on %s part %s" % (disk, part))
+    except Exception:
+        pass
+    print("  db key: %s  cert: %s" % ("present" if os.path.isfile(conf["DB_KEY"]) else "missing",
+                                      "present" if os.path.isfile(conf["DB_CERT"]) else "missing"))
+    try:
+        efi = efi_info()
+        ent = find_uefi_entry(efi, NV_LOADER_PATH)
+        print("  UEFI: BootOrder=%s BootNext=%s NVUnlock=%s" %
+              (",".join(efi["order"]), efi["bootnext"], ent["num"] if ent else "missing"))
+    except Exception as e:
+        print("  UEFI: unavailable (%s)" % e)
+    # uefi detail
+    if os.path.isfile(os.path.join(ESP_NV, "install.json")):
+        info = read_json(os.path.join(ESP_NV, "install.json"), {})
+        sig_ok, why = verify_loader_sig(conf, os.path.join(ESP_NV, "BOOTX64.EFI"))
+        print("  uefi: installed version=%s rollback=%s families=%s chain=%s loader_sig=%s" %
+              (info.get("version"), info.get("rollback_version"), ",".join(info.get("families", [])),
+               info.get("chain_target"), "OK" if sig_ok else "FAIL(%s)" % why))
+        bad = [rel for rel, want in (info.get("root_files") or {}).items()
+               if (not os.path.isfile(os.path.join(BOOT, rel))) or sha256_file(os.path.join(BOOT, rel)) != want]
+        print("  uefi: boot files=%s rollback_dir=%s" %
+              ("OK" if not bad else "MISMATCH:" + ",".join(bad),
+               "present" if os.path.isdir(info.get("rollback_dir", "")) else "missing"))
+        if os.path.isfile(os.path.join(BOOT, "loader.log")):
+            st = os.stat(os.path.join(BOOT, "loader.log"))
+            fresh = st.st_mtime >= btime() - 120
+            with open(os.path.join(BOOT, "loader.log"), "rb") as f:
+                t = f.read().decode("utf-8", "replace")
+            m = re.findall(r"TX: multi-GPU pass complete \((\d+) target\(s\) processed\)", t)
+            print("  uefi: loader.log current_boot=%s last_targets=%s transaction_complete=%s" %
+                  (fresh, m[-1] if m else "?", "TX: FINAL: transaction complete" in t))
+        else:
+            print("  uefi: loader.log absent (no NVUnlock boot yet)")
+    # kmod detail
+    try:
+        a = kmod_artifact_state(conf)
+        print("  kmod: artifacts=%s version_ok=%s sig=%s entry=%s" %
+              (a["present"], a["version_ok"], "OK" if a["sig_ok"] else "FAIL", "present" if os.path.isfile(a["entry"]) else "missing"))
+        cmdline = open("/proc/cmdline").read() if os.path.isfile("/proc/cmdline") else ""
+        print("  kmod: running cmdline_target=%s module_loaded=%s" %
+              ("yes" if "gpu_unlock.targets=" in cmdline else "no", os.path.isdir("/sys/module/gpu_unlock")))
+    except Exception:
+        pass
+    # overrides
+    for var, label in (("LoaderEntryOneShot", "bootctl OneShot"), ("LoaderEntryDefault", "bootctl Default")):
+        hits = glob.glob("/sys/firmware/efi/efivars/%s-*" % var)
+        if hits:
+            try:
+                with open(hits[0], "rb") as f:
+                    val = f.read()[4:].decode("utf-16-le", "ignore").strip("\x00")
+            except OSError:
+                val = "?"
+            print("  %s: %s" % (label, val))
+    # services/hooks
+    hooks = [os.path.join(HOOK_DIR, f) for f in ("95-omarchy-gpu-unlock-rebuild.hook", "96-omarchy-gpu-unlock-repair.hook")]
+    units = [os.path.join(UNIT_DIR, f) for f in ("omarchy-gpu-unlock-autocommit.service", "omarchy-gpu-unlock-repair.service")]
+    print("  hooks: %s  units: %s" % (
+        "installed" if all(os.path.isfile(h) for h in hooks) else "missing",
+        "installed" if all(os.path.isfile(u) for u in units) else "missing"))
+    lv = state.get("last_verify")
+    if lv:
+        print("  last_verify: %s ok=%s" % (lv.get("at"), lv.get("ok")))
+    if state.get("backend") == "uefi" and os.path.isfile(CONF) is False:
+        print("  note: %s missing" % CONF)
+    return 0
+
+
+# ------------------------------------------------------------------ install
+
+def cmd_install(args):
+    require_root()
+    conf = load_conf()
+    if not os.path.isfile(CONF):
+        atomic_write(CONF, DEFAULT_CONF_TEXT, 0o644)
+        log("wrote default config " + CONF)
+        conf = load_conf()
+    gpus = detect_gpus()
+    bl = detect_bootloader()
+    backend = args.backend or conf.get("BACKEND", "auto")
+    if backend == "auto":
+        backend = choose_backend(gpus, bl)
+    if backend == "uefi":
+        return install_uefi(args, conf, gpus, bl)
+    if backend == "kmod":
+        return install_kmod(args, conf, gpus, bl)
+    die("unknown backend: " + backend)
+
+
+def cmd_hook_rebuild(args):
+    require_root()
+    state = load_state()
+    if state.get("backend") != "kmod":
+        log("hook-rebuild: kmod backend is not active (backend=%s); skipping" % state.get("backend"))
+        return 0
+    try:
+        run([helper("omarchy-gpu-unlock-kernel-sync")])
+        run([helper("omarchy-gpu-unlock-build")], capture=False)
+    except Exception as e:
+        log("hook-rebuild failed: %s; falling back to stock boot entry" % e)
+        run(["bootctl", "set-default"], check=False)
+        run(["bootctl", "set-oneshot"], check=False)
+        return 0
+    if state.get("phase") == "committed":
+        run(["bootctl", "set-default", "gpu-unlock.conf"], check=False)
+        run(["bootctl", "set-oneshot"], check=False)
+    log("hook-rebuild: kmod rebuild complete for kernel %s" % installed_kmod_release())
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="omarchy-gpu-unlock", description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("status", help="show detected host, backend and staged state")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("install", help="stage and arm a backend (one-shot test boot)")
+    p.add_argument("--backend", choices=("auto", "uefi", "kmod"), default=None)
+    p.add_argument("--layout-dir", default=None, help="prebuilt nv-uefi layout for the active version")
+    p.add_argument("--rollback-dir", default=None, help="prebuilt nv-uefi layout for the rollback version")
+    p.add_argument("--families", default=None, help="override nv-uefi families (ga102,ad102,...)")
+    p.add_argument("--chain-target", default=None, help="override chainloader EFI path")
+    p.add_argument("--no-arm", action="store_true", help="do not arm the one-shot test boot")
+    p.add_argument("--rebuild", action="store_true", help="force a kmod kernel/module/initramfs rebuild")
+    p.set_defaults(func=cmd_install)
+
+    p = sub.add_parser("verify", help="verify boot evidence; --commit makes the backend persistent")
+    p.add_argument("--commit", action="store_true")
+    p.add_argument("--auto", action="store_true", help="non-interactive service mode (never fails the unit)")
+    p.set_defaults(func=cmd_verify)
+
+    p = sub.add_parser("repair", help="repair entry, signature, BootOrder, boot files")
+    p.add_argument("--auto", action="store_true")
+    p.set_defaults(func=cmd_repair)
+
+    p = sub.add_parser("rollback", help="restore stock boot selection")
+    p.add_argument("--purge", action="store_true", help="also remove backend files, hooks and state")
+    p.set_defaults(func=cmd_rollback)
+
+    p = sub.add_parser("hook-rebuild", help="pacman hook entry point for linux-omarchy upgrades")
+    p.set_defaults(func=cmd_hook_rebuild)
+
+    args = ap.parse_args()
+    try:
+        return args.func(args) or 0
+    except RuntimeError as e:
+        die(str(e))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

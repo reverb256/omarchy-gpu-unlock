@@ -1,0 +1,13 @@
+[Unit]
+Description=omarchy-gpu-unlock: verify test boot and commit persistent boot
+After=local-fs.target omarchy-gpu-unlock-repair.service
+Wants=omarchy-gpu-unlock-repair.service
+ConditionPathExists=/var/lib/omarchy-gpu-unlock/state.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/omarchy-gpu-unlock verify --commit --auto
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

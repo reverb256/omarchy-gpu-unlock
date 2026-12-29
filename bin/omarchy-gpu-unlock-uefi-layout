@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Build a pinned nv-uefi-unlocker layout (assets + loader + tx.ini) for one or
+# more GPU families. Downloads only official release assets, checks pinned
+# SHA-256 sums, then runs the upstream maker non-interactively.
+set -euo pipefail
+umask 077
+
+VERSION=v2.3.0-rc5
+FAMILIES=""
+CHAIN=""
+OUT=""
+AUTO_RUN=5
+CACHE=${OMARCHY_GPU_UNLOCK_CACHE:-/var/lib/omarchy-gpu-unlock/nv-uefi/downloads}
+
+die() { echo "omarchy-gpu-unlock-uefi-layout: $*" >&2; exit 1; }
+usage() {
+  cat <<'USAGE'
+usage: omarchy-gpu-unlock-uefi-layout --families ga102[,ad102] --chain-target '\EFI\...' --out DIR [options]
+  --version TAG     pinned release (v2.3.0-rc5 | v2.2.1), default v2.3.0-rc5
+  --families LIST   nv-uefi families: ga102, ad102, tu10x (comma list allowed)
+  --chain-target P  EFI chainload target, e.g. \EFI\systemd\systemd-bootx64.efi
+  --out DIR         output layout directory (must not exist or is replaced)
+  --auto-run SEC    countdown 0..30 written to tx.ini (default 5)
+  --cache DIR       download/work cache (default /var/lib/omarchy-gpu-unlock/nv-uefi/downloads)
+  -h, --help
+USAGE
+}
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --version) VERSION=${2:?}; shift 2 ;;
+    --families) FAMILIES=${2:?}; shift 2 ;;
+    --chain-target) CHAIN=${2:?}; shift 2 ;;
+    --out) OUT=${2:?}; shift 2 ;;
+    --auto-run) AUTO_RUN=${2:?}; shift 2 ;;
+    --cache) CACHE=${2:?}; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown argument: $1" ;;
+  esac
+done
+[[ -n $FAMILIES ]] || die "--families is required"
+[[ -n $CHAIN ]] || die "--chain-target is required"
+[[ -n $OUT ]] || die "--out is required"
+[[ $AUTO_RUN =~ ^[0-9]+$ ]] && (( AUTO_RUN >= 0 && AUTO_RUN <= 30 )) || die "auto-run must be 0..30"
+
+case "$VERSION" in
+  v2.3.0-rc5)
+    ZIP_SHA=4456ffb4526dbe35a93a926cc3ee9695808239876ef16f52a493c64b561517fd
+    LOADER_SHA=67fb9bec0985f20994f1c3d9cb2b74237523416db57f1e443d6e430b4bc7f670 ;;
+  v2.2.1)
+    ZIP_SHA=581fb4106a884c38f5a3b5049dab4aef88f32c3c396c35744068806eac19584e
+    LOADER_SHA=3aa2b2c36b2bcc51af8053718df68d5c696b4e7dcad472bd661d72e83deba976 ;;
+  *) die "unsupported version $VERSION (pinned: v2.3.0-rc5, v2.2.1)" ;;
+esac
+VER=${VERSION#v}
+for c in curl unzip sha256sum bash; do command -v "$c" >/dev/null || die "missing command: $c"; done
+
+mkdir -p "$CACHE" && cd "$CACHE"
+base="https://github.com/physicsdolphin/nv-uefi-unlocker/releases/download/$VERSION"
+for f in "nv-uefi-unlocker-$VERSION.zip" "BOOTX64.EFI.$VER" "SHA256SUMS.$VER"; do
+  [[ -s $f ]] || curl -fsSL -o "$f" "$base/$f"
+done
+printf '%s  %s\n' "$ZIP_SHA" "nv-uefi-unlocker-$VERSION.zip" | sha256sum -c -
+printf '%s  %s\n' "$LOADER_SHA" "BOOTX64.EFI.$VER" | sha256sum -c -
+grep -qx "$ZIP_SHA  nv-uefi-unlocker-$VERSION.zip" "SHA256SUMS.$VER" || die "zip sha does not match upstream SHA256SUMS"
+grep -qx "$LOADER_SHA  BOOTX64.EFI.$VER" "SHA256SUMS.$VER" || die "loader sha does not match upstream SHA256SUMS"
+
+rm -rf "release-$VERSION" && mkdir -p "release-$VERSION"
+unzip -q -o "nv-uefi-unlocker-$VERSION.zip" -d "release-$VERSION"
+[[ -f release-$VERSION/make-usbroot.sh && -f release-$VERSION/assets-x86_64-linux ]] || die "release zip layout unexpected"
+
+rm -rf "$OUT"
+bash "release-$VERSION/make-usbroot.sh" \
+  --family "$FAMILIES" \
+  --assets "$PWD/release-$VERSION/assets-x86_64-linux" \
+  --boot-efi "$PWD/BOOTX64.EFI.$VER" \
+  --out "$OUT" --work "$PWD/work" \
+  --no-install-prompt --no-marker-prompt --auto-run "$AUTO_RUN" \
+  --chain-target "$CHAIN" </dev/null
+printf '%s  %s\n' "$LOADER_SHA" "$OUT/EFI/BOOT/BOOTX64.EFI" | sha256sum -c -
+echo "layout ready: $OUT (version=$VERSION families=$FAMILIES chain=$CHAIN)"

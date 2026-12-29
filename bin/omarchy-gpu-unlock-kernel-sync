@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Make LINUX_SRC match the installed linux-omarchy package. Fast path: the
+# existing source tree already matches. Otherwise fetch the matching Omarchy
+# PKGBUILD + patches from omacom/omarchy-pkgs, run makepkg --nobuild as
+# BUILD_USER, and atomically point the LINUX_SRC symlink at the new tree.
+set -euo pipefail
+CONF=${OMARCHY_GPU_UNLOCK_CONF:-/etc/omarchy-gpu-unlock.conf}
+[[ -r $CONF ]] || { echo "kernel-sync: missing $CONF" >&2; exit 1; }
+# shellcheck disable=SC1090
+. "$CONF"
+LIB=/var/lib/omarchy-gpu-unlock
+LINUX_SRC=${LINUX_SRC:-$LIB/linux}
+BUILD_USER=${BUILD_USER:-}
+PKG=$(pacman -Q linux-omarchy 2>/dev/null | awk '{print $1" "$2}')
+[[ -n $PKG ]] || { echo "kernel-sync: linux-omarchy is not installed" >&2; exit 1; }
+FULLVER=${PKG#* }
+EPOCH=""; REST=$FULLVER
+if [[ $FULLVER == *:* ]]; then EPOCH=${FULLVER%%:*}; REST=${FULLVER#*:}; fi
+PKGVER=${REST%-*}; PKGREL=${REST##*-}
+KVER="$REST-omarchy"
+
+if [[ -f $LINUX_SRC/include/config/kernel.release && $(cat "$LINUX_SRC/include/config/kernel.release") == "$KVER" ]] \
+   && grep -q '^CONFIG_SYSTEM_TRUSTED_KEYS="certs/omarchy-modules.pem"' "$LINUX_SRC/.config" \
+   && [[ -f $LINUX_SRC/certs/omarchy-modules.pem ]]; then
+  echo "kernel-sync: source already matches $KVER"
+  exit 0
+fi
+[[ -n $BUILD_USER ]] || { echo "kernel-sync: set BUILD_USER in $CONF" >&2; exit 1; }
+id "$BUILD_USER" >/dev/null 2>&1 || { echo "kernel-sync: no such user $BUILD_USER" >&2; exit 1; }
+BUILD_GROUP=$(id -gn "$BUILD_USER")
+command -v runuser >/dev/null || { echo "kernel-sync: runuser missing" >&2; exit 1; }
+command -v makepkg >/dev/null || { echo "kernel-sync: makepkg missing" >&2; exit 1; }
+
+REPO="$LIB/omarchy-pkgs"
+WORK="$LIB/kernel-src-work"
+install -d -m 0755 "$LIB"
+install -d -m 0755 -o "$BUILD_USER" -g "$BUILD_GROUP" "$REPO" "$WORK"
+run_as() { runuser -u "$BUILD_USER" -- "$@"; }
+
+if [[ ! -d $REPO/.git ]]; then
+  run_as git clone --depth 1 --filter=blob:none --sparse \
+    https://github.com/omacom/omarchy-pkgs.git "$REPO"
+  run_as git -C "$REPO" sparse-checkout set pkgbuilds/linux-omarchy
+else
+  run_as git -C "$REPO" fetch --depth 1 origin master
+  run_as git -C "$REPO" checkout -qf FETCH_HEAD || run_as git -C "$REPO" reset --hard FETCH_HEAD
+fi
+
+matches_pkgbuild() { # reads stdin
+  local text; text=$(cat)
+  grep -qx "pkgver=$PKGVER" <<<"$text" || return 1
+  grep -qx "pkgrel=$PKGREL" <<<"$text" || return 1
+  if [[ -n $EPOCH ]]; then grep -qx "epoch=$EPOCH" <<<"$text" || return 1; fi
+  return 0
+}
+if ! matches_pkgbuild < "$REPO/pkgbuilds/linux-omarchy/PKGBUILD"; then
+  echo "kernel-sync: repo HEAD does not match installed $FULLVER; searching history"
+  run_as git -C "$REPO" fetch --unshallow origin master >/dev/null 2>&1 || run_as git -C "$REPO" fetch origin master >/dev/null 2>&1 || true
+  found=""
+  while read -r c; do
+    [[ -n $c ]] || continue
+    if run_as git -C "$REPO" show "$c:pkgbuilds/linux-omarchy/PKGBUILD" 2>/dev/null | matches_pkgbuild; then found=$c; break; fi
+  done < <(run_as git -C "$REPO" log --format=%H -- pkgbuilds/linux-omarchy/PKGBUILD | head -300)
+  [[ -n $found ]] || { echo "kernel-sync: no omarchy-pkgs commit matches linux-omarchy $FULLVER" >&2; exit 1; }
+  run_as git -C "$REPO" checkout -qf "$found"
+fi
+
+rm -rf "$WORK/pkg" "$WORK/gnupg"
+mkdir -p "$WORK/pkg" "$WORK/gnupg"
+cp -a "$REPO/pkgbuilds/linux-omarchy/." "$WORK/pkg/"
+chown -R "$BUILD_USER:$BUILD_GROUP" "$WORK/pkg" "$WORK/gnupg"
+chmod 700 "$WORK/gnupg"
+shopt -s nullglob
+for k in "$WORK/pkg/keys/pgp/"*; do
+  [[ -f $k ]] || continue
+  run_as env GNUPGHOME="$WORK/gnupg" gpg --batch --quiet --import "$k" >/dev/null 2>&1 || true
+done
+shopt -u nullglob
+
+echo "kernel-sync: preparing linux-omarchy $FULLVER source (downloads + patches)"
+if ! run_as env GNUPGHOME="$WORK/gnupg" bash -c 'cd "$1" && makepkg --nobuild --noconfirm --nodeps' _ "$WORK/pkg"; then
+  echo "kernel-sync: PGP check path failed; retrying with --skippgpcheck (sha256 still enforced)"
+  run_as env GNUPGHOME="$WORK/gnupg" bash -c 'cd "$1" && makepkg --nobuild --noconfirm --nodeps --skippgpcheck' _ "$WORK/pkg"
+fi
+SRC="$WORK/pkg/src/linux-$PKGVER"
+[[ -f $SRC/Makefile ]] || { echo "kernel-sync: prepared source missing: $SRC" >&2; exit 1; }
+grep -q '^CONFIG_SYSTEM_TRUSTED_KEYS="certs/omarchy-modules.pem"' "$SRC/.config" || {
+  echo "kernel-sync: prepared .config does not have the expected trusted key path" >&2; exit 1; }
+
+if [[ -e $LINUX_SRC && ! -L $LINUX_SRC ]]; then
+  echo "kernel-sync: LINUX_SRC=$LINUX_SRC is a real directory; set LINUX_SRC to a symlink path (e.g. $LIB/linux)" >&2
+  exit 1
+fi
+mkdir -p "$(dirname "$LINUX_SRC")"
+ln -sfn "$SRC" "$LINUX_SRC.new"
+mv -Tf "$LINUX_SRC.new" "$LINUX_SRC"
+echo "kernel-sync: $LINUX_SRC -> $SRC ($KVER)"

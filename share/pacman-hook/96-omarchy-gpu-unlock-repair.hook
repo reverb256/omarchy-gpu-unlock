@@ -1,0 +1,12 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = systemd-boot
+Target = limine
+Target = sbctl
+
+[Action]
+Description = omarchy-gpu-unlock: repairing boot entry, signature and staged files...
+When = PostTransaction
+Exec = /usr/local/sbin/omarchy-gpu-unlock repair --auto

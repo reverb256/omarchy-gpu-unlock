@@ -5,6 +5,6 @@ Type = Package
 Target = linux-omarchy
 
 [Action]
-Description = Rebuilding the gpu-unlock kernel and initramfs...
+Description = omarchy-gpu-unlock: rebuild gpu-unlock kernel when the kmod backend is active...
 When = PostTransaction
-Exec = /usr/local/sbin/omarchy-gpu-unlock-build
+Exec = /usr/local/sbin/omarchy-gpu-unlock hook-rebuild

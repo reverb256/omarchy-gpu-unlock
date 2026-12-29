@@ -1,0 +1,13 @@
+[Unit]
+Description=omarchy-gpu-unlock: repair boot entry, signature and staged files
+After=local-fs.target
+Before=omarchy-gpu-unlock-autocommit.service
+ConditionPathExists=/etc/omarchy-gpu-unlock.conf
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/omarchy-gpu-unlock repair --auto
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target
