@@ -1302,11 +1302,15 @@ def cmd_status(args):
     # kmod detail
     try:
         a = kmod_artifact_state(conf)
-        print("  kmod: artifacts=%s version_ok=%s sig=%s entry=%s" %
-              (a["present"], a["version_ok"], "OK" if a["sig_ok"] else "FAIL", "present" if os.path.isfile(a["entry"]) else "missing"))
-        cmdline = open("/proc/cmdline").read() if os.path.isfile("/proc/cmdline") else ""
-        print("  kmod: running cmdline_target=%s module_loaded=%s" %
-              ("yes" if "gpu_unlock.targets=" in cmdline else "no", os.path.isdir("/sys/module/gpu_unlock")))
+        if not a["present"]:
+            print("  kmod: not staged (fallback only)")
+        else:
+            print("  kmod: artifacts=%s version_ok=%s sig=%s entry=%s" %
+                  (a["present"], a["version_ok"], "OK" if a["sig_ok"] else "FAIL", "present" if os.path.isfile(a["entry"]) else "missing"))
+            if state.get("backend") == "kmod":
+                cmdline = open("/proc/cmdline").read() if os.path.isfile("/proc/cmdline") else ""
+                print("  kmod: running cmdline_target=%s module_loaded=%s" %
+                      ("yes" if "gpu_unlock.targets=" in cmdline else "no", os.path.isdir("/sys/module/gpu_unlock")))
     except Exception:
         pass
     # overrides
@@ -1365,12 +1369,12 @@ def cmd_hook_rebuild(args):
         run([helper("omarchy-gpu-unlock-build")], capture=False)
     except Exception as e:
         log("hook-rebuild failed: %s; falling back to stock boot entry" % e)
-        run(["bootctl", "set-default"], check=False)
-        run(["bootctl", "set-oneshot"], check=False)
+        run(["bootctl", "set-default", ""], check=False)
+        run(["bootctl", "set-oneshot", ""], check=False)
         return 0
     if state.get("phase") == "committed":
         run(["bootctl", "set-default", "gpu-unlock.conf"], check=False)
-        run(["bootctl", "set-oneshot"], check=False)
+        run(["bootctl", "set-oneshot", ""], check=False)
     log("hook-rebuild: kmod rebuild complete for kernel %s" % installed_kmod_release())
     return 0
 
