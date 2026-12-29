@@ -320,11 +320,12 @@ def detect_gpus():
 
 def detect_bootloader():
     checks = [
-        ("systemd-boot", os.path.join(BOOT, "EFI/systemd/systemd-bootx64.efi"), "\\EFI\\systemd\\systemd-bootx64.efi"),
-        ("limine", os.path.join(BOOT, "EFI/limine/limine_x64.efi"), "\\EFI\\limine\\limine_x64.efi"),
+        ("systemd-boot", "\\EFI\\systemd\\systemd-bootx64.efi"),
+        ("limine", "\\EFI\\limine\\limine_x64.efi"),
     ]
-    for name, path, chain in checks:
-        if os.path.isfile(path):
+    for name, chain in checks:
+        path = esp_file_for_efi_path(chain)
+        if path and os.path.isfile(path):
             return {"name": name, "efi": path, "chain_target": chain}
     for g in sorted(glob.glob(os.path.join(BOOT, "EFI/*/grubx64.efi"))):
         rel = g[len(BOOT):].replace("/", "\\")
@@ -536,6 +537,7 @@ def sign_loader(conf, unsigned, out_path):
             die("Secure Boot is enabled (or UEFI_SIGN=always) but sbctl db key/cert are missing")
         atomic_copy(unsigned, out_path, 0o600)
         return
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
     tmp = out_path + ".tmp"
     if os.path.exists(tmp):
         os.unlink(tmp)
@@ -558,11 +560,21 @@ def verify_loader_sig(conf, loader):
 # --------------------------------------------------------------- efi entries
 
 def clear_bootctl_overrides():
-    for var, cmd in (("LoaderEntryOneShot", ["bootctl", "set-oneshot"]),
-                     ("LoaderEntryDefault", ["bootctl", "set-default"])):
-        if glob.glob("/sys/firmware/efi/efivars/%s-*" % var):
-            r = run(cmd, check=False)
-            log("cleared %s (rc=%d)" % (var, r.returncode))
+    for var, cmd in (("LoaderEntryOneShot", ["bootctl", "set-oneshot", ""]),
+                     ("LoaderEntryDefault", ["bootctl", "set-default", ""])):
+        paths = glob.glob("/sys/firmware/efi/efivars/%s-*" % var)
+        if not paths:
+            continue
+        r = run(cmd, check=False)
+        # bootctl removes the variable; if it did not, remove the efivar directly.
+        for p in glob.glob("/sys/firmware/efi/efivars/%s-*" % var):
+            try:
+                os.chmod(p, 0o600)
+                os.unlink(p)
+            except OSError as e:
+                log("failed to remove %s: %s" % (var, e))
+        left = glob.glob("/sys/firmware/efi/efivars/%s-*" % var)
+        log("cleared %s (rc=%d, remaining=%d)" % (var, r.returncode, len(left)))
 
 
 def ensure_nv_entry():
@@ -580,8 +592,10 @@ def ensure_nv_entry():
             run(["efibootmgr", "-b", ent["num"], "-a"], check=False)
             efi = efi_info()
             ent = find_uefi_entry(efi, NV_LOADER_PATH) or ent
-    if ent["num"] not in efi["order"]:
-        new_order = efi["order"] + [ent["num"]]
+    # Safe default: NVUnlock stays at the END of BootOrder until verify --commit.
+    # (efibootmgr -c can prepend the new entry, so always normalize the order.)
+    new_order = [x for x in efi["order"] if x != ent["num"]] + [ent["num"]]
+    if new_order != efi["order"]:
         run(["efibootmgr", "-o", ",".join(new_order)])
     return ent["num"]
 
@@ -745,6 +759,10 @@ def install_uefi(args, conf, gpus, bl):
         "installed_at": now_iso(),
     }
     write_json(os.path.join(ESP_NV, "install.json"), install_info, 0o600)
+    stale_log = os.path.join(BOOT, "loader.log")
+    if os.path.exists(stale_log):
+        os.unlink(stale_log)
+        log("removed stale /boot/loader.log before arming test boot")
     os.sync()
 
     bootnum = ensure_nv_entry()
@@ -995,6 +1013,10 @@ def cmd_verify(args):
         if args.auto:
             return 0
         die("no installed backend; run: sudo omarchy-gpu-unlock install")
+    if state.get("phase") == "rolled_back":
+        if args.auto:
+            return 0
+        die("backend is rolled back; run: sudo omarchy-gpu-unlock install to re-arm")
     if state.get("phase") == "committed" and args.commit:
         print("already committed: backend=%s" % backend)
         return 0
@@ -1132,7 +1154,7 @@ def repair_kmod(state, conf):
     elif phase == "rolled_back":
         for var in glob.glob("/sys/firmware/efi/efivars/LoaderEntryDefault-*"):
             _ = var
-            run(["bootctl", "set-default"], check=False)
+            run(["bootctl", "set-default", ""], check=False)
 
 
 def cmd_repair(args):
@@ -1172,11 +1194,18 @@ def cmd_rollback(args):
             remove_nv_from_order(num)
         run(["efibootmgr", "-N"], check=False)
         if args.purge:
+            ent = find_uefi_entry(efi_info(), NV_LOADER_PATH)
+            if ent is not None:
+                run(["efibootmgr", "-b", ent["num"], "-B"], check=False)
             for rel in (ue.get("root_files") or {}):
                 p = os.path.join(BOOT, rel)
                 if os.path.isfile(p):
                     os.unlink(p)
-            shutil.rmtree(ESP_NV, ignore_errors=True)
+            for extra in (os.path.join(BOOT, "loader.log"), ESP_NV):
+                if os.path.isdir(extra):
+                    shutil.rmtree(extra, ignore_errors=True)
+                elif os.path.isfile(extra):
+                    os.unlink(extra)
             shutil.rmtree(os.path.join(LIB, "nv-uefi"), ignore_errors=True)
     elif backend == "kmod":
         clear_bootctl_overrides()
