@@ -1107,6 +1107,25 @@ def restore_esp_from_cache(state, conf):
     return True
 
 
+def omarchy_boot_switch_phase():
+    """Return Omarchy's own boot loader switch phase, if that store exists."""
+    path = "/var/lib/omarchy/boot/state"
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("phase="):
+                    return line.strip().split("=", 1)[1]
+    except OSError:
+        pass
+    return ""
+
+
+def omarchy_boot_switch_busy():
+    # limine -> systemd-boot moves the boot order through staged/trial/promoted;
+    # our repair must not put NVUnlock first while that switch is still running.
+    return omarchy_boot_switch_phase() in ("staged", "trial", "promoted")
+
+
 def repair_uefi(state, conf):
     ue = state.setdefault("uefi", {})
     restore_esp_from_cache(state, conf)
@@ -1121,12 +1140,21 @@ def repair_uefi(state, conf):
     efi = efi_info()
     phase = state.get("phase")
     if phase == "committed":
-        order = [bootnum] + [x for x in efi["order"] if x != bootnum]
-        if efi["order"] != order:
-            run(["efibootmgr", "-o", ",".join(order)])
-            log("repair uefi: restored BootOrder priority for Boot%s" % bootnum)
-        if efi.get("bootnext"):
-            run(["efibootmgr", "-N"], check=False)
+        chain = ue.get("chain_target", "")
+        target = esp_file_for_efi_path(chain) if chain else None
+        if omarchy_boot_switch_busy():
+            log("repair uefi: Omarchy boot switch in progress (phase=%s); leaving BootOrder untouched" %
+                omarchy_boot_switch_phase())
+        elif not (target and os.path.isfile(target)):
+            log("repair uefi: chain target %s is missing; leaving BootOrder untouched until install re-targets the bootloader" %
+                (chain or "-"))
+        else:
+            order = [bootnum] + [x for x in efi["order"] if x != bootnum]
+            if efi["order"] != order:
+                run(["efibootmgr", "-o", ",".join(order)])
+                log("repair uefi: restored BootOrder priority for Boot%s" % bootnum)
+            if efi.get("bootnext"):
+                run(["efibootmgr", "-N"], check=False)
     elif phase in ("testing", "staged"):
         if bootnum not in efi["order"]:
             run(["efibootmgr", "-o", ",".join(efi["order"] + [bootnum])])
