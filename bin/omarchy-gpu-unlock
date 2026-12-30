@@ -15,6 +15,9 @@ Lifecycle:
               The enabled autocommit service runs this automatically after the
               first test boot.
   repair   -> idempotent repair of entry, signature, BootOrder, boot files.
+  fix-bootorder -> recreate the NVUnlock entry with fresh Boot#### numbers so
+              firmware that keeps resetting BootOrder refreshes its default
+              order (standard UEFI variables only).
   rollback -> restores stock boot selection; --purge removes the backend.
 """
 from __future__ import annotations
@@ -45,6 +48,11 @@ LOG_FILE = "/var/log/omarchy-gpu-unlock.log"
 STATE_FILE = os.path.join(LIB, "state.json")
 
 PINS = {
+    "v2.3.0-rc6": {
+        "zip": "d5791793de5dd36eee5cfc8e539c4330c2cea7a3aad8136addcc870b05dabb7c",
+        "loader": "2fae1de296e2893abf3449875ff8a752cf6bb6e105afe693b906d12f354a67af",
+        "rollback": False,
+    },
     "v2.3.0-rc5": {
         "zip": "4456ffb4526dbe35a93a926cc3ee9695808239876ef16f52a493c64b561517fd",
         "loader": "67fb9bec0985f20994f1c3d9cb2b74237523416db57f1e443d6e430b4bc7f670",
@@ -184,10 +192,13 @@ def load_conf():
         "LINUX_SRC": os.path.join(LIB, "linux"),
         "GPU_UNLOCK_SRC": os.path.join(LIB, "gpu-unlock"),
         "BUILD_USER": "",
-        "UEFI_VERSION": "v2.3.0-rc5",
+        "UEFI_VERSION": "v2.3.0-rc6",
         "UEFI_ROLLBACK_VERSION": "v2.2.1",
         "UEFI_CHAIN_TARGET": "",
+        "UEFI_CHAIN_TARGET_DISK": "",
         "UEFI_AUTO_RUN": "5",
+        "UEFI_OUTPUT": "normal",
+        "UEFI_CONSOLE": "auto",
         "UEFI_SIGN": "auto",
         "DB_KEY": "/var/lib/sbctl/keys/db/db.key",
         "DB_CERT": "/var/lib/sbctl/keys/db/db.pem",
@@ -216,11 +227,17 @@ BACKEND=auto
 # Value for the gpu_unlock.targets= kernel parameter (kmod backend).
 TARGETS=all
 # uefi backend: pinned upstream releases (SHA-256 pinned in omarchy-gpu-unlock).
-UEFI_VERSION=v2.3.0-rc5
+UEFI_VERSION=v2.3.0-rc6
 UEFI_ROLLBACK_VERSION=v2.2.1
 # Optional chainload override, e.g. \\EFI\\systemd\\systemd-bootx64.efi
 UEFI_CHAIN_TARGET=
+UEFI_CHAIN_TARGET_DISK=
 UEFI_AUTO_RUN=5
+# UEFI loader console output: normal | quiet | ultrafast (upstream tx.ini output).
+UEFI_OUTPUT=normal
+# UEFI loader boot-screen mirror: auto | on | off. off hides the loader screen
+# from boot; keep UEFI_AUTO_RUN armed so the run stays unattended.
+UEFI_CONSOLE=auto
 # auto = sign the loader when sbctl db keys exist; fail if Secure Boot is on and keys are missing.
 UEFI_SIGN=auto
 # kmod backend paths.
@@ -378,13 +395,36 @@ def efi_info():
     return info
 
 
+def entry_loader_path(ent):
+    m = re.search(r"(\\[A-Za-z0-9_.\\-]+\.efi)", ent["devpath"], re.I)
+    return m.group(1) if m else ""
+
+
 def find_uefi_entry(efi, loader_path):
     want = loader_path.replace("/", "\\").casefold()
     for ent in efi["entries"]:
-        m = re.search(r"(\\[A-Za-z0-9_.\\-]+\.efi)", ent["devpath"], re.I)
-        if m and m.group(1).casefold() == want:
+        if entry_loader_path(ent).casefold() == want:
             return ent
     return None
+
+
+# AMI's DefaultBootOrder is read as a diagnostic hint only. It is a vendor
+# variable and is never written; fix-bootorder uses standard Boot#### and
+# BootOrder only.
+AMI_DEFAULT_BOOT_ORDER = "/sys/firmware/efi/efivars/DefaultBootOrder-45cf35f6-0d6e-4d04-856a-0370a5b16f53"
+
+
+def default_boot_order():
+    """Read the AMI DefaultBootOrder hint as a list of boot numbers, or None."""
+    try:
+        with open(AMI_DEFAULT_BOOT_ORDER, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    body = data[4:]
+    if not body or len(body) % 2:
+        return None
+    return ["%04X" % int.from_bytes(body[i:i + 2], "little") for i in range(0, len(body), 2)]
 
 
 def esp_file_for_efi_path(efi_path):
@@ -437,7 +477,8 @@ def parse_tx_ini(text):
     return vals
 
 
-def verify_layout_dir(layout, version, families, chain_target, auto_run=None):
+def verify_layout_dir(layout, version, families, chain_target, auto_run=None, output=None, console=None,
+                     chain_target_disk=None):
     if version not in PINS:
         die("unsupported nv-uefi version %s (pinned: %s)" % (version, ", ".join(sorted(PINS))))
     if not os.path.isdir(layout):
@@ -457,6 +498,11 @@ def verify_layout_dir(layout, version, families, chain_target, auto_run=None):
     got_chain = tx.get("chain_target", "")
     if got_chain.casefold() != chain_target.casefold():
         die("layout chain_target %r does not match %r" % (got_chain, chain_target))
+    if chain_target_disk and (version != "v2.2.1" or "chain_target_disk" in tx):
+        want_disk = chain_target_disk.strip().strip("{}").casefold()
+        got_disk = tx.get("chain_target_disk", "").strip().strip("{}").casefold()
+        if got_disk != want_disk:
+            die("layout chain_target_disk %r does not match %r" % (got_disk, want_disk))
     if "i_know_what_i_am_doing" not in tx:
         die("layout tx.ini is not armed (missing i_know_what_i_am_doing)")
     try:
@@ -467,7 +513,19 @@ def verify_layout_dir(layout, version, families, chain_target, auto_run=None):
         die("layout i_know_what_i_am_doing out of range 0..30")
     if auto_run is not None and str(auto_run).isdigit() and secs != int(auto_run):
         die("layout auto-run %d != configured %s" % (secs, auto_run))
-    for legacy in ("i_know_what_i_am_doing.txt", "chain-target.txt", "tx-quiet.txt", "tx-ultrafast.txt"):
+    if output is not None:
+        got_output = tx.get("output", "normal")
+        if got_output != output:
+            die("layout output %r != configured %r" % (got_output, output))
+    if console is not None and console != "auto":
+        if version == "v2.2.1":
+            nc = tx.get("no_console", "").strip().lower()
+            got_console = "off" if nc in ("true", "1", "yes") else ("on" if nc in ("false", "0", "no") else "auto")
+        else:
+            got_console = tx.get("console", "auto")
+        if got_console != console:
+            die("layout console %r != configured %r" % (got_console, console))
+    for legacy in ("i_know_what_i_am_doing.txt", "chain-target.txt", "chain-target-disk.txt", "tx-quiet.txt", "tx-ultrafast.txt"):
         if os.path.exists(os.path.join(layout, legacy)):
             die("layout carries conflicting legacy marker " + legacy)
     loader = os.path.join(layout, "EFI/BOOT/BOOTX64.EFI")
@@ -655,15 +713,28 @@ def choose_backend(gpus, bl):
 
 
 def ensure_layout(version, families, chain, conf, provided=None):
+    output = conf.get("UEFI_OUTPUT", "normal") or "normal"
+    console = conf.get("UEFI_CONSOLE", "auto") or "auto"
+    chain_disk = conf.get("UEFI_CHAIN_TARGET_DISK", "") or ""
+    if output not in ("normal", "quiet", "ultrafast"):
+        die("UEFI_OUTPUT must be normal, quiet or ultrafast (got %r)" % output)
+    if console not in ("auto", "on", "off"):
+        die("UEFI_CONSOLE must be auto, on or off (got %r)" % console)
     if provided:
-        verify_layout_dir(provided, version, families, chain, auto_run=conf.get("UEFI_AUTO_RUN"))
+        verify_layout_dir(provided, version, families, chain, auto_run=conf.get("UEFI_AUTO_RUN"),
+                          output=output, console=console, chain_target_disk=chain_disk)
         return provided
     out = tempfile.mkdtemp(prefix="omarchy-gpu-unlock-layout-")
     shutil.rmtree(out)
-    run([helper("omarchy-gpu-unlock-uefi-layout"), "--version", version,
-         "--families", ",".join(families), "--chain-target", chain,
-         "--auto-run", str(conf.get("UEFI_AUTO_RUN", "5")), "--out", out])
-    verify_layout_dir(out, version, families, chain, auto_run=conf.get("UEFI_AUTO_RUN"))
+    layout_cmd = [helper("omarchy-gpu-unlock-uefi-layout"), "--version", version,
+                  "--families", ",".join(families), "--chain-target", chain,
+                  "--auto-run", str(conf.get("UEFI_AUTO_RUN", "5")),
+                  "--output", output, "--console", console, "--out", out]
+    if chain_disk and version != "v2.2.1":
+        layout_cmd += ["--chain-target-disk", chain_disk]
+    run(layout_cmd)
+    verify_layout_dir(out, version, families, chain, auto_run=conf.get("UEFI_AUTO_RUN"),
+                      output=output, console=console, chain_target_disk=chain_disk)
     return out
 
 
@@ -692,7 +763,7 @@ def install_esp_layout(version, cache, signed_dest, root_dest=BOOT, rollback=Fal
                     os.unlink(os.path.join(BOOT, entry))
                 except OSError:
                     pass
-        for legacy in ("i_know_what_i_am_doing.txt", "chain-target.txt", "tx-quiet.txt", "tx-ultrafast.txt"):
+        for legacy in ("i_know_what_i_am_doing.txt", "chain-target.txt", "chain-target-disk.txt", "tx-quiet.txt", "tx-ultrafast.txt"):
             p = os.path.join(BOOT, legacy)
             if os.path.exists(p):
                 os.unlink(p)
@@ -938,11 +1009,11 @@ def uefi_evidence(state, conf, gpus):
         bad = ("TX: FINAL: 0 card(s) unlocked" in txt) or ("\\tx.ini refused" in txt)
         add("no loader refusal", not bad)
         handoffs = len(re.findall(r"HANDOFF-OUT:", txt))
-        done = ("TX: FINAL: transaction complete" in txt or
+        done = ("FINAL: transaction complete" in txt or
                 "SELECTOR RESULT: transaction complete" in txt or
                 handoffs >= n_targets)
         add("transaction complete", done, "handoff_lines=%d" % handoffs)
-        proc = [int(x) for x in re.findall(r"TX: multi-GPU pass complete \((\d+) target\(s\) processed\)", txt)]
+        proc = [int(x) for x in re.findall(r"TX: multi-GPU pass complete \((\d+) target\(s\)", txt)]
         n_proc = proc[-1] if proc else handoffs
         add("all target GPUs processed", n_proc >= n_targets, "processed=%d expected=%d" % (n_proc, n_targets))
         ss = txt.count("SS0=0x88888888")
@@ -1107,6 +1178,59 @@ def restore_esp_from_cache(state, conf):
     return True
 
 
+def omarchy_boot_switch_phase():
+    """Return Omarchy's own boot loader switch phase, if that store exists."""
+    path = "/var/lib/omarchy/boot/state"
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("phase="):
+                    return line.strip().split("=", 1)[1]
+    except OSError:
+        pass
+    return ""
+
+
+def omarchy_boot_switch_busy():
+    # limine -> systemd-boot moves the boot order through staged/trial/promoted;
+    # our repair must not put NVUnlock first while that switch is still running.
+    return omarchy_boot_switch_phase() in ("staged", "trial", "promoted")
+
+
+def note_bootorder_drift(ue, efi, bootnum):
+    """Record firmware BootOrder reset evidence; return the updated drift dict."""
+    drift = dict(ue.get("bootorder_drift") or {})
+    count = int(drift.get("count", 0)) + 1
+    now = now_iso()
+    drift.update({
+        "count": count,
+        "first_seen": drift.get("first_seen") or now,
+        "last_seen": now,
+        "bootcurrent": efi.get("current"),
+        "observed_order": list(efi.get("order") or []),
+        "expected_first": bootnum,
+    })
+    hint = default_boot_order()
+    if hint is not None:
+        drift["default_order"] = hint
+    ue["bootorder_drift"] = drift
+    ren = ue.get("bootorder_renumber")
+    if ren and ren.get("pending"):
+        ren["pending"] = False
+        ren["failed"] = True
+        ren["failed_at"] = now
+    return drift
+
+
+def bootorder_fix_hint(ue):
+    ren = ue.get("bootorder_renumber") or {}
+    if ren.get("failed"):
+        return ("fresh-entry renumber did not stick; retry 'sudo omarchy-gpu-unlock fix-bootorder', "
+                "set NVUnlock first in firmware setup (Boot/BBS priorities), or update firmware")
+    return ("run 'sudo omarchy-gpu-unlock fix-bootorder' (fresh Boot#### entry, standard UEFI only) "
+            "or set NVUnlock first in firmware setup (Boot/BBS priorities)")
+
+
 def repair_uefi(state, conf):
     ue = state.setdefault("uefi", {})
     restore_esp_from_cache(state, conf)
@@ -1121,12 +1245,44 @@ def repair_uefi(state, conf):
     efi = efi_info()
     phase = state.get("phase")
     if phase == "committed":
-        order = [bootnum] + [x for x in efi["order"] if x != bootnum]
-        if efi["order"] != order:
-            run(["efibootmgr", "-o", ",".join(order)])
-            log("repair uefi: restored BootOrder priority for Boot%s" % bootnum)
-        if efi.get("bootnext"):
-            run(["efibootmgr", "-N"], check=False)
+        chain = ue.get("chain_target", "")
+        target = esp_file_for_efi_path(chain) if chain else None
+        if omarchy_boot_switch_busy():
+            log("repair uefi: Omarchy boot switch in progress (phase=%s); leaving BootOrder untouched" %
+                omarchy_boot_switch_phase())
+        elif not (target and os.path.isfile(target)):
+            log("repair uefi: chain target %s is missing; leaving BootOrder untouched until install re-targets the bootloader" %
+                (chain or "-"))
+        else:
+            # Firmware that ignores standard BootOrder (AMI/MSI, Insyde, ...) puts
+            # its own default first again at POST. Count those boots, re-apply the
+            # order once, and point at fix-bootorder when the reset repeats.
+            nv_first = bool(efi["order"]) and efi["order"][0] == bootnum
+            ren = ue.get("bootorder_renumber") or {}
+            if nv_first:
+                if ue.get("bootorder_drift"):
+                    log("repair uefi: firmware kept BootOrder priority for Boot%s; cleared drift state" % bootnum)
+                    ue.pop("bootorder_drift", None)
+                if ren.get("pending"):
+                    ren["pending"] = False
+                    ren["verified_at"] = now_iso()
+                    log("repair uefi: fresh entry Boot%s is first after renumber; firmware refreshed its boot order" % bootnum)
+            else:
+                drift = note_bootorder_drift(ue, efi, bootnum)
+                order = [bootnum] + [x for x in efi["order"] if x != bootnum]
+                if efi["order"] != order:
+                    run(["efibootmgr", "-o", ",".join(order)])
+                default_txt = ",".join(drift.get("default_order") or []) or "-"
+                seen = "BootCurrent=%s BootOrder=%s DefaultBootOrder=%s" % (
+                    efi.get("current") or "-", ",".join(efi["order"]) or "-", default_txt)
+                if drift["count"] >= 2:
+                    log("repair uefi: firmware keeps resetting BootOrder (NVUnlock Boot%s not first on %d boots; %s); "
+                        "re-applied priority; %s" % (bootnum, drift["count"], seen, bootorder_fix_hint(ue)))
+                else:
+                    log("repair uefi: BootOrder drift (NVUnlock Boot%s not first; %s); re-applied priority" %
+                        (bootnum, seen))
+            if efi.get("bootnext"):
+                run(["efibootmgr", "-N"], check=False)
     elif phase in ("testing", "staged"):
         if bootnum not in efi["order"]:
             run(["efibootmgr", "-o", ",".join(efi["order"] + [bootnum])])
@@ -1174,6 +1330,96 @@ def cmd_repair(args):
         if not args.auto:
             eprint("repair failed: %s" % e)
             return 1
+    return 0
+
+
+# ---------------------------------------------------------- bootorder renumber
+
+def cmd_fix_bootorder(args):
+    """Recreate the NVUnlock entry with fresh Boot#### numbers (standard UEFI only).
+
+    Firmware that keeps its own default boot order (AMI/MSI, Insyde, ...) may
+    refresh it after the old entry numbers are replaced and removed. The step
+    order follows the validated Reefy sequence: create a fresh entry, order it
+    first, delete the old entries, reboot. Vendor variables are never written.
+    """
+    require_root()
+    state = load_state()
+    if state.get("backend") != "uefi" or state.get("phase") != "committed":
+        die("fix-bootorder needs a committed uefi backend (run: sudo omarchy-gpu-unlock verify --commit)")
+    ue = state.setdefault("uefi", {})
+    if omarchy_boot_switch_busy():
+        die("Omarchy boot switch is in progress (phase=%s); finish it first" % omarchy_boot_switch_phase())
+    chain = ue.get("chain_target", "")
+    target = esp_file_for_efi_path(chain) if chain else None
+    if not (target and os.path.isfile(target)):
+        die("chain target %s is missing; re-run install to re-target the bootloader" % (chain or "-"))
+    efi = efi_info()
+    want = NV_LOADER_PATH.replace("/", "\\").casefold()
+    olds = [e for e in efi["entries"] if entry_loader_path(e).casefold() == want]
+    if not olds:
+        die("NVUnlock UEFI entry not found; run: sudo omarchy-gpu-unlock repair")
+    old_nums = sorted({e["num"] for e in olds})
+    old_order = list(efi["order"])
+    before = {e["num"] for e in efi["entries"]}
+    disk, part = esp_disk_part()
+    r = run(["efibootmgr", "-c", "-d", disk, "-p", str(part), "-L", NV_LABEL, "-l", NV_LOADER_PATH], check=False)
+    if r.returncode != 0:
+        die("could not create fresh NVUnlock entry: %s" % ((r.stderr or r.stdout or "").strip()[:300]))
+    efi2 = efi_info()
+    fresh = [e for e in efi2["entries"] if e["num"] not in before and entry_loader_path(e).casefold() == want]
+    if len(fresh) != 1:
+        for e in fresh:
+            run(["efibootmgr", "-b", e["num"], "-B"], check=False)
+        die("could not identify the fresh NVUnlock entry (found %d)" % len(fresh))
+    new_num = fresh[0]["num"]
+    if not fresh[0]["active"]:
+        run(["efibootmgr", "-b", new_num, "-a"], check=False)
+    order = [new_num] + [x for x in old_order if x not in old_nums and x != new_num]
+    r = run(["efibootmgr", "-o", ",".join(order)], check=False)
+    if r.returncode != 0:
+        run(["efibootmgr", "-b", new_num, "-B"], check=False)
+        die("could not set BootOrder for the fresh entry: %s" % ((r.stderr or r.stdout or "").strip()[:300]))
+    failed_del = []
+    for num in old_nums:
+        r = run(["efibootmgr", "-b", num, "-B"], check=False)
+        if r.returncode != 0:
+            failed_del.append(num)
+    efi3 = efi_info()
+    stale = {e["num"] for e in efi3["entries"]
+             if entry_loader_path(e).casefold() == want and e["num"] != new_num}
+    if stale:
+        failed_del = sorted(set(failed_del) | stale)
+        order3 = [new_num] + [x for x in efi3["order"] if x != new_num and x not in stale]
+        run(["efibootmgr", "-o", ",".join(order3)], check=False)
+        efi3 = efi_info()
+    if not efi3["order"] or efi3["order"][0] != new_num:
+        order3 = [new_num] + [x for x in efi3["order"] if x != new_num]
+        run(["efibootmgr", "-o", ",".join(order3)], check=False)
+        efi3 = efi_info()
+    if not efi3["order"] or efi3["order"][0] != new_num:
+        die("fresh NVUnlock entry Boot%s exists but BootOrder is %s" %
+            (new_num, ",".join(efi3["order"]) or "-"))
+    ue["bootnum"] = new_num
+    ue["boot_order_committed"] = list(efi3["order"])
+    ue["bootorder_renumber"] = {
+        "at": now_iso(),
+        "old": old_nums,
+        "new": new_num,
+        "order": list(efi3["order"]),
+        "pending": True,
+    }
+    ue.pop("bootorder_drift", None)
+    save_state(state)
+    run(["efibootmgr", "-N"], check=False)
+    log("fix-bootorder: fresh NVUnlock entry Boot%s -> Boot%s; BootOrder=%s; failed_delete=%s" %
+        (",".join(old_nums), new_num, ",".join(efi3["order"]), ",".join(failed_del) or "-"))
+    print("recreated NVUnlock entry: Boot%s -> Boot%s" % (",".join(old_nums), new_num))
+    print("BootOrder: %s" % ",".join(efi3["order"]))
+    if failed_del:
+        print("warning: could not delete old entry Boot%s; firmware may not refresh its default order" %
+              ",".join(failed_del))
+    print("reboot, then check: sudo omarchy-gpu-unlock status (expect the fresh NVUnlock entry first and loader.log fresh)")
     return 0
 
 
@@ -1273,8 +1519,9 @@ def cmd_status(args):
     try:
         efi = efi_info()
         ent = find_uefi_entry(efi, NV_LOADER_PATH)
-        print("  UEFI: BootOrder=%s BootNext=%s NVUnlock=%s" %
-              (",".join(efi["order"]), efi["bootnext"], ent["num"] if ent else "missing"))
+        print("  UEFI: BootCurrent=%s BootOrder=%s BootNext=%s NVUnlock=%s" %
+              (efi["current"] or "-", ",".join(efi["order"]), efi["bootnext"] or "-",
+               ent["num"] if ent else "missing"))
     except Exception as e:
         print("  UEFI: unavailable (%s)" % e)
     # uefi detail
@@ -1294,11 +1541,25 @@ def cmd_status(args):
             fresh = st.st_mtime >= btime() - 120
             with open(os.path.join(BOOT, "loader.log"), "rb") as f:
                 t = f.read().decode("utf-8", "replace")
-            m = re.findall(r"TX: multi-GPU pass complete \((\d+) target\(s\) processed\)", t)
+            m = re.findall(r"TX: multi-GPU pass complete \((\d+) target\(s\)", t)
             print("  uefi: loader.log current_boot=%s last_targets=%s transaction_complete=%s" %
-                  (fresh, m[-1] if m else "?", "TX: FINAL: transaction complete" in t))
+                  (fresh, m[-1] if m else "?", "FINAL: transaction complete" in t))
         else:
             print("  uefi: loader.log absent (no NVUnlock boot yet)")
+    ue_s = state.get("uefi") or {}
+    drift = ue_s.get("bootorder_drift") or {}
+    ren = ue_s.get("bootorder_renumber") or {}
+    if state.get("phase") == "committed":
+        if drift.get("count", 0) >= 2:
+            print("  uefi: BootOrder reset by firmware on %d boot(s) (BootCurrent=%s; DefaultBootOrder=%s); %s" %
+                  (drift["count"], drift.get("bootcurrent") or "-",
+                   ",".join(drift.get("default_order") or []) or "-", bootorder_fix_hint(ue_s)))
+        elif drift.get("count"):
+            print("  uefi: BootOrder drift seen once (BootCurrent=%s); repair re-applied priority" %
+                  (drift.get("bootcurrent") or "-"))
+        elif ren.get("pending"):
+            print("  uefi: fresh NVUnlock entry Boot%s created (was %s); reboot to verify firmware keeps it first" %
+                  (ren.get("new"), ",".join(ren.get("old") or []) or "-"))
     # kmod detail
     try:
         a = kmod_artifact_state(conf)
@@ -1404,6 +1665,9 @@ def main():
     p = sub.add_parser("repair", help="repair entry, signature, BootOrder, boot files")
     p.add_argument("--auto", action="store_true")
     p.set_defaults(func=cmd_repair)
+
+    p = sub.add_parser("fix-bootorder", help="recreate the NVUnlock entry with fresh Boot#### numbers so firmware refreshes BootOrder")
+    p.set_defaults(func=cmd_fix_bootorder)
 
     p = sub.add_parser("rollback", help="restore stock boot selection")
     p.add_argument("--purge", action="store_true", help="also remove backend files, hooks and state")
