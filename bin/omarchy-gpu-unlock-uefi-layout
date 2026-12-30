@@ -5,22 +5,28 @@
 set -euo pipefail
 umask 077
 
-VERSION=v2.3.0-rc5
+VERSION=v2.3.0-rc6
 FAMILIES=""
 CHAIN=""
+CHAIN_DISK=""
 OUT=""
 AUTO_RUN=5
+OUTPUT=normal
+CONSOLE=auto
 CACHE=${OMARCHY_GPU_UNLOCK_CACHE:-/var/lib/omarchy-gpu-unlock/nv-uefi/downloads}
 
 die() { echo "omarchy-gpu-unlock-uefi-layout: $*" >&2; exit 1; }
 usage() {
   cat <<'USAGE'
 usage: omarchy-gpu-unlock-uefi-layout --families ga102[,ad102] --chain-target '\EFI\...' --out DIR [options]
-  --version TAG     pinned release (v2.3.0-rc5 | v2.2.1), default v2.3.0-rc5
+  --version TAG     pinned release (v2.3.0-rc6 | v2.2.1), default v2.3.0-rc6
   --families LIST   nv-uefi families: ga102, ad102, tu10x (comma list allowed)
   --chain-target P  EFI chainload target, e.g. \EFI\systemd\systemd-bootx64.efi
+  --chain-target-disk G  GPT partition GUID of chainloader ESP (multi-ESP hosts)
   --out DIR         output layout directory (must not exist or is replaced)
   --auto-run SEC    countdown 0..30 written to tx.ini (default 5)
+  --output MODE     tx.ini output: normal | quiet | ultrafast (default normal)
+  --console MODE    tx.ini console: auto | on | off (default auto)
   --cache DIR       download/work cache (default /var/lib/omarchy-gpu-unlock/nv-uefi/downloads)
   -h, --help
 USAGE
@@ -30,8 +36,11 @@ while [[ $# -gt 0 ]]; do
     --version) VERSION=${2:?}; shift 2 ;;
     --families) FAMILIES=${2:?}; shift 2 ;;
     --chain-target) CHAIN=${2:?}; shift 2 ;;
+    --chain-target-disk) CHAIN_DISK=${2:?}; shift 2 ;;
     --out) OUT=${2:?}; shift 2 ;;
     --auto-run) AUTO_RUN=${2:?}; shift 2 ;;
+    --output) OUTPUT=${2:?}; shift 2 ;;
+    --console) CONSOLE=${2:?}; shift 2 ;;
     --cache) CACHE=${2:?}; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown argument: $1" ;;
@@ -39,17 +48,27 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -n $FAMILIES ]] || die "--families is required"
 [[ -n $CHAIN ]] || die "--chain-target is required"
+if [[ -n $CHAIN_DISK ]]; then
+  if ! [[ $CHAIN_DISK =~ ^\{?[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}?$ || $CHAIN_DISK =~ ^[Hh][Dd]\([Pp][Aa][Rr][Tt][0-9]+,[Ss][Ii][Gg][0-9A-Fa-f-]+\)$ ]]; then
+    die "--chain-target-disk must be a GPT partition GUID or hd(partN,sigGUID)"
+  fi
+fi
 [[ -n $OUT ]] || die "--out is required"
 [[ $AUTO_RUN =~ ^[0-9]+$ ]] && (( AUTO_RUN >= 0 && AUTO_RUN <= 30 )) || die "auto-run must be 0..30"
+case "$OUTPUT" in normal|quiet|ultrafast) ;; *) die "--output must be normal, quiet or ultrafast" ;; esac
+case "$CONSOLE" in auto|on|off) ;; *) die "--console must be auto, on or off" ;; esac
 
 case "$VERSION" in
+  v2.3.0-rc6)
+    ZIP_SHA=d5791793de5dd36eee5cfc8e539c4330c2cea7a3aad8136addcc870b05dabb7c
+    LOADER_SHA=2fae1de296e2893abf3449875ff8a752cf6bb6e105afe693b906d12f354a67af ;;
   v2.3.0-rc5)
     ZIP_SHA=4456ffb4526dbe35a93a926cc3ee9695808239876ef16f52a493c64b561517fd
     LOADER_SHA=67fb9bec0985f20994f1c3d9cb2b74237523416db57f1e443d6e430b4bc7f670 ;;
   v2.2.1)
     ZIP_SHA=581fb4106a884c38f5a3b5049dab4aef88f32c3c396c35744068806eac19584e
     LOADER_SHA=3aa2b2c36b2bcc51af8053718df68d5c696b4e7dcad472bd661d72e83deba976 ;;
-  *) die "unsupported version $VERSION (pinned: v2.3.0-rc5, v2.2.1)" ;;
+  *) die "unsupported version $VERSION (pinned: v2.3.0-rc6, v2.2.1)" ;;
 esac
 VER=${VERSION#v}
 for c in curl unzip sha256sum bash; do command -v "$c" >/dev/null || die "missing command: $c"; done
@@ -61,20 +80,45 @@ for f in "nv-uefi-unlocker-$VERSION.zip" "BOOTX64.EFI.$VER" "SHA256SUMS.$VER"; d
 done
 printf '%s  %s\n' "$ZIP_SHA" "nv-uefi-unlocker-$VERSION.zip" | sha256sum -c -
 printf '%s  %s\n' "$LOADER_SHA" "BOOTX64.EFI.$VER" | sha256sum -c -
-grep -qx "$ZIP_SHA  nv-uefi-unlocker-$VERSION.zip" "SHA256SUMS.$VER" || die "zip sha does not match upstream SHA256SUMS"
-grep -qx "$LOADER_SHA  BOOTX64.EFI.$VER" "SHA256SUMS.$VER" || die "loader sha does not match upstream SHA256SUMS"
+grep -qE "^$ZIP_SHA [ *]nv-uefi-unlocker-$VERSION\.zip$" "SHA256SUMS.$VER" || die "zip sha does not match upstream SHA256SUMS"
+grep -qE "^$LOADER_SHA [ *]BOOTX64\.EFI\.$VER$" "SHA256SUMS.$VER" || die "loader sha does not match upstream SHA256SUMS"
 
 rm -rf "release-$VERSION" && mkdir -p "release-$VERSION"
 unzip -q -o "nv-uefi-unlocker-$VERSION.zip" -d "release-$VERSION"
 [[ -f release-$VERSION/make-usbroot.sh && -f release-$VERSION/assets-x86_64-linux ]] || die "release zip layout unexpected"
 
 rm -rf "$OUT"
-bash "release-$VERSION/make-usbroot.sh" \
-  --family "$FAMILIES" \
-  --assets "$PWD/release-$VERSION/assets-x86_64-linux" \
-  --boot-efi "$PWD/BOOTX64.EFI.$VER" \
-  --out "$OUT" --work "$PWD/work" \
-  --no-install-prompt --no-marker-prompt --auto-run "$AUTO_RUN" \
-  --chain-target "$CHAIN" </dev/null
+maker_args=(
+  --family "$FAMILIES"
+  --assets "$PWD/release-$VERSION/assets-x86_64-linux"
+  --boot-efi "$PWD/BOOTX64.EFI.$VER"
+  --out "$OUT" --work "$PWD/work"
+  --no-install-prompt --no-marker-prompt --auto-run "$AUTO_RUN"
+  --chain-target "$CHAIN"
+)
+case "$OUTPUT" in
+  quiet) maker_args+=(--quiet) ;;
+  ultrafast) maker_args+=(--ultrafast) ;;
+esac
+bash "release-$VERSION/make-usbroot.sh" "${maker_args[@]}" </dev/null
 printf '%s  %s\n' "$LOADER_SHA" "$OUT/EFI/BOOT/BOOTX64.EFI" | sha256sum -c -
-echo "layout ready: $OUT (version=$VERSION families=$FAMILIES chain=$CHAIN)"
+if [[ $CONSOLE != auto ]]; then
+  [[ -f $OUT/tx.ini ]] || die "layout is missing tx.ini: $OUT"
+  if grep -qE '^[[:space:]]*(console|no_console)[[:space:]]*=' "$OUT/tx.ini"; then
+    die "tx.ini already carries a console arm: $OUT/tx.ini"
+  fi
+  if [[ $VERSION == v2.2.1 ]]; then
+    [[ $CONSOLE == off ]] && nc=true || nc=false
+    printf 'no_console = %s\r\n' "$nc" >> "$OUT/tx.ini"
+  else
+    printf 'console = %s\r\n' "$CONSOLE" >> "$OUT/tx.ini"
+  fi
+fi
+if [[ -n $CHAIN_DISK ]]; then
+  [[ -f $OUT/tx.ini ]] || die "layout is missing tx.ini: $OUT"
+  if grep -qE '^[[:space:]]*chain_target_disk[[:space:]]*=' "$OUT/tx.ini"; then
+    die "tx.ini already carries chain_target_disk: $OUT/tx.ini"
+  fi
+  printf 'chain_target_disk = %s\r\n' "$CHAIN_DISK" >> "$OUT/tx.ini"
+fi
+echo "layout ready: $OUT (version=$VERSION families=$FAMILIES chain=$CHAIN chain_disk=${CHAIN_DISK:-none} output=$OUTPUT console=$CONSOLE)"

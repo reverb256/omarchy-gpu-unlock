@@ -62,7 +62,7 @@ supported. Set `BACKEND=uefi` or `BACKEND=kmod` in
 ## Security model
 
 - Release archives and loaders are pinned by SHA-256 to official
-  `physicsdolphin/nv-uefi-unlocker` releases (`v2.3.0-rc5` active,
+  `physicsdolphin/nv-uefi-unlocker` releases (`v2.3.0-rc6` active,
   `v2.2.1` stable rollback). A layout whose loader does not match the pinned
   upstream binary is rejected before signing.
 - The loader is signed with the host's Secure Boot `db` key and verified with
@@ -90,7 +90,8 @@ sudo install -Dm644 share/omarchy-gpu-unlock.conf /etc/omarchy-gpu-unlock.conf
 ```
 
 Edit `/etc/omarchy-gpu-unlock.conf` if needed (`BACKEND`, `BUILD_USER`, `LINUX_SRC`,
-`GPU_UNLOCK_SRC`). Then:
+`GPU_UNLOCK_SRC`, `UEFI_AUTO_RUN`, `UEFI_OUTPUT`, `UEFI_CONSOLE`, `UEFI_CHAIN_TARGET_DISK`). `UEFI_CHAIN_TARGET_DISK=<GPT part GUID>` pins the chainload volume on hosts with more than one ESP. `UEFI_CONSOLE=off`
+hides the NVUnlock boot screen (`loader.log` keeps recording; keep auto-run armed). Then:
 
 ```sh
 sudo omarchy-gpu-unlock install              # auto-detects backend, stages and arms one-shot test
@@ -157,10 +158,11 @@ firmware boot menu, or use the stable `v2.2.1-rollback` layout staged at
 
 ## Layout builder and kernel sync
 
-- `bin/omarchy-gpu-unlock-uefi-layout --version v2.3.0-rc5 --families ga102,ad102 --chain-target '\EFI\systemd\systemd-bootx64.efi' --out DIR`
+- `bin/omarchy-gpu-unlock-uefi-layout --version v2.3.0-rc6 --families ga102,ad102 --chain-target '\EFI\systemd\systemd-bootx64.efi' --out DIR`
   downloads the pinned release, verifies SHA-256, and runs upstream
-  `make-usbroot.sh` non-interactively (`tx.ini` with `chain_target` and
-  `i_know_what_i_am_doing = 5`).
+  `make-usbroot.sh` non-interactively (`tx.ini` with `chain_target`,
+  `i_know_what_i_am_doing`, and optional `--output quiet|ultrafast` /
+  `--console off`).
 - `bin/omarchy-gpu-unlock-kernel-sync` points `LINUX_SRC` at a source tree that
   matches the installed `linux-omarchy` (fast path if it already matches;
   otherwise fetches the matching Omarchy PKGBUILD and patches and runs

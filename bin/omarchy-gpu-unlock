@@ -48,6 +48,11 @@ LOG_FILE = "/var/log/omarchy-gpu-unlock.log"
 STATE_FILE = os.path.join(LIB, "state.json")
 
 PINS = {
+    "v2.3.0-rc6": {
+        "zip": "d5791793de5dd36eee5cfc8e539c4330c2cea7a3aad8136addcc870b05dabb7c",
+        "loader": "2fae1de296e2893abf3449875ff8a752cf6bb6e105afe693b906d12f354a67af",
+        "rollback": False,
+    },
     "v2.3.0-rc5": {
         "zip": "4456ffb4526dbe35a93a926cc3ee9695808239876ef16f52a493c64b561517fd",
         "loader": "67fb9bec0985f20994f1c3d9cb2b74237523416db57f1e443d6e430b4bc7f670",
@@ -187,10 +192,13 @@ def load_conf():
         "LINUX_SRC": os.path.join(LIB, "linux"),
         "GPU_UNLOCK_SRC": os.path.join(LIB, "gpu-unlock"),
         "BUILD_USER": "",
-        "UEFI_VERSION": "v2.3.0-rc5",
+        "UEFI_VERSION": "v2.3.0-rc6",
         "UEFI_ROLLBACK_VERSION": "v2.2.1",
         "UEFI_CHAIN_TARGET": "",
+        "UEFI_CHAIN_TARGET_DISK": "",
         "UEFI_AUTO_RUN": "5",
+        "UEFI_OUTPUT": "normal",
+        "UEFI_CONSOLE": "auto",
         "UEFI_SIGN": "auto",
         "DB_KEY": "/var/lib/sbctl/keys/db/db.key",
         "DB_CERT": "/var/lib/sbctl/keys/db/db.pem",
@@ -219,11 +227,17 @@ BACKEND=auto
 # Value for the gpu_unlock.targets= kernel parameter (kmod backend).
 TARGETS=all
 # uefi backend: pinned upstream releases (SHA-256 pinned in omarchy-gpu-unlock).
-UEFI_VERSION=v2.3.0-rc5
+UEFI_VERSION=v2.3.0-rc6
 UEFI_ROLLBACK_VERSION=v2.2.1
 # Optional chainload override, e.g. \\EFI\\systemd\\systemd-bootx64.efi
 UEFI_CHAIN_TARGET=
+UEFI_CHAIN_TARGET_DISK=
 UEFI_AUTO_RUN=5
+# UEFI loader console output: normal | quiet | ultrafast (upstream tx.ini output).
+UEFI_OUTPUT=normal
+# UEFI loader boot-screen mirror: auto | on | off. off hides the loader screen
+# from boot; keep UEFI_AUTO_RUN armed so the run stays unattended.
+UEFI_CONSOLE=auto
 # auto = sign the loader when sbctl db keys exist; fail if Secure Boot is on and keys are missing.
 UEFI_SIGN=auto
 # kmod backend paths.
@@ -463,7 +477,8 @@ def parse_tx_ini(text):
     return vals
 
 
-def verify_layout_dir(layout, version, families, chain_target, auto_run=None):
+def verify_layout_dir(layout, version, families, chain_target, auto_run=None, output=None, console=None,
+                     chain_target_disk=None):
     if version not in PINS:
         die("unsupported nv-uefi version %s (pinned: %s)" % (version, ", ".join(sorted(PINS))))
     if not os.path.isdir(layout):
@@ -483,6 +498,11 @@ def verify_layout_dir(layout, version, families, chain_target, auto_run=None):
     got_chain = tx.get("chain_target", "")
     if got_chain.casefold() != chain_target.casefold():
         die("layout chain_target %r does not match %r" % (got_chain, chain_target))
+    if chain_target_disk and (version != "v2.2.1" or "chain_target_disk" in tx):
+        want_disk = chain_target_disk.strip().strip("{}").casefold()
+        got_disk = tx.get("chain_target_disk", "").strip().strip("{}").casefold()
+        if got_disk != want_disk:
+            die("layout chain_target_disk %r does not match %r" % (got_disk, want_disk))
     if "i_know_what_i_am_doing" not in tx:
         die("layout tx.ini is not armed (missing i_know_what_i_am_doing)")
     try:
@@ -493,7 +513,19 @@ def verify_layout_dir(layout, version, families, chain_target, auto_run=None):
         die("layout i_know_what_i_am_doing out of range 0..30")
     if auto_run is not None and str(auto_run).isdigit() and secs != int(auto_run):
         die("layout auto-run %d != configured %s" % (secs, auto_run))
-    for legacy in ("i_know_what_i_am_doing.txt", "chain-target.txt", "tx-quiet.txt", "tx-ultrafast.txt"):
+    if output is not None:
+        got_output = tx.get("output", "normal")
+        if got_output != output:
+            die("layout output %r != configured %r" % (got_output, output))
+    if console is not None and console != "auto":
+        if version == "v2.2.1":
+            nc = tx.get("no_console", "").strip().lower()
+            got_console = "off" if nc in ("true", "1", "yes") else ("on" if nc in ("false", "0", "no") else "auto")
+        else:
+            got_console = tx.get("console", "auto")
+        if got_console != console:
+            die("layout console %r != configured %r" % (got_console, console))
+    for legacy in ("i_know_what_i_am_doing.txt", "chain-target.txt", "chain-target-disk.txt", "tx-quiet.txt", "tx-ultrafast.txt"):
         if os.path.exists(os.path.join(layout, legacy)):
             die("layout carries conflicting legacy marker " + legacy)
     loader = os.path.join(layout, "EFI/BOOT/BOOTX64.EFI")
@@ -681,15 +713,28 @@ def choose_backend(gpus, bl):
 
 
 def ensure_layout(version, families, chain, conf, provided=None):
+    output = conf.get("UEFI_OUTPUT", "normal") or "normal"
+    console = conf.get("UEFI_CONSOLE", "auto") or "auto"
+    chain_disk = conf.get("UEFI_CHAIN_TARGET_DISK", "") or ""
+    if output not in ("normal", "quiet", "ultrafast"):
+        die("UEFI_OUTPUT must be normal, quiet or ultrafast (got %r)" % output)
+    if console not in ("auto", "on", "off"):
+        die("UEFI_CONSOLE must be auto, on or off (got %r)" % console)
     if provided:
-        verify_layout_dir(provided, version, families, chain, auto_run=conf.get("UEFI_AUTO_RUN"))
+        verify_layout_dir(provided, version, families, chain, auto_run=conf.get("UEFI_AUTO_RUN"),
+                          output=output, console=console, chain_target_disk=chain_disk)
         return provided
     out = tempfile.mkdtemp(prefix="omarchy-gpu-unlock-layout-")
     shutil.rmtree(out)
-    run([helper("omarchy-gpu-unlock-uefi-layout"), "--version", version,
-         "--families", ",".join(families), "--chain-target", chain,
-         "--auto-run", str(conf.get("UEFI_AUTO_RUN", "5")), "--out", out])
-    verify_layout_dir(out, version, families, chain, auto_run=conf.get("UEFI_AUTO_RUN"))
+    layout_cmd = [helper("omarchy-gpu-unlock-uefi-layout"), "--version", version,
+                  "--families", ",".join(families), "--chain-target", chain,
+                  "--auto-run", str(conf.get("UEFI_AUTO_RUN", "5")),
+                  "--output", output, "--console", console, "--out", out]
+    if chain_disk and version != "v2.2.1":
+        layout_cmd += ["--chain-target-disk", chain_disk]
+    run(layout_cmd)
+    verify_layout_dir(out, version, families, chain, auto_run=conf.get("UEFI_AUTO_RUN"),
+                      output=output, console=console, chain_target_disk=chain_disk)
     return out
 
 
@@ -718,7 +763,7 @@ def install_esp_layout(version, cache, signed_dest, root_dest=BOOT, rollback=Fal
                     os.unlink(os.path.join(BOOT, entry))
                 except OSError:
                     pass
-        for legacy in ("i_know_what_i_am_doing.txt", "chain-target.txt", "tx-quiet.txt", "tx-ultrafast.txt"):
+        for legacy in ("i_know_what_i_am_doing.txt", "chain-target.txt", "chain-target-disk.txt", "tx-quiet.txt", "tx-ultrafast.txt"):
             p = os.path.join(BOOT, legacy)
             if os.path.exists(p):
                 os.unlink(p)
@@ -964,11 +1009,11 @@ def uefi_evidence(state, conf, gpus):
         bad = ("TX: FINAL: 0 card(s) unlocked" in txt) or ("\\tx.ini refused" in txt)
         add("no loader refusal", not bad)
         handoffs = len(re.findall(r"HANDOFF-OUT:", txt))
-        done = ("TX: FINAL: transaction complete" in txt or
+        done = ("FINAL: transaction complete" in txt or
                 "SELECTOR RESULT: transaction complete" in txt or
                 handoffs >= n_targets)
         add("transaction complete", done, "handoff_lines=%d" % handoffs)
-        proc = [int(x) for x in re.findall(r"TX: multi-GPU pass complete \((\d+) target\(s\) processed\)", txt)]
+        proc = [int(x) for x in re.findall(r"TX: multi-GPU pass complete \((\d+) target\(s\)", txt)]
         n_proc = proc[-1] if proc else handoffs
         add("all target GPUs processed", n_proc >= n_targets, "processed=%d expected=%d" % (n_proc, n_targets))
         ss = txt.count("SS0=0x88888888")
@@ -1496,9 +1541,9 @@ def cmd_status(args):
             fresh = st.st_mtime >= btime() - 120
             with open(os.path.join(BOOT, "loader.log"), "rb") as f:
                 t = f.read().decode("utf-8", "replace")
-            m = re.findall(r"TX: multi-GPU pass complete \((\d+) target\(s\) processed\)", t)
+            m = re.findall(r"TX: multi-GPU pass complete \((\d+) target\(s\)", t)
             print("  uefi: loader.log current_boot=%s last_targets=%s transaction_complete=%s" %
-                  (fresh, m[-1] if m else "?", "TX: FINAL: transaction complete" in t))
+                  (fresh, m[-1] if m else "?", "FINAL: transaction complete" in t))
         else:
             print("  uefi: loader.log absent (no NVUnlock boot yet)")
     ue_s = state.get("uefi") or {}
